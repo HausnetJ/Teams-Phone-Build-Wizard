@@ -1,0 +1,367 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+  Gets temporary Microsoft numbers for a Teams Phone pilot of __ORG__, so the whole setup can be
+  tested while the real numbers stay with the old carrier.
+.DESCRIPTION
+  Generated __GENERATED__ by the Teams Phone Build Wizard.
+  Default is a DRY RUN: it signs in, counts what the pilot needs, checks the number types Microsoft
+  offers, and changes nothing. With -Execute (and the typed confirmation) it:
+    1. reuses free Calling Plan numbers already in the tenant, then
+    2. searches for and buys the rest in the area codes given (first one first),
+    3. writes pilot-numbers.json (real number -> pilot number), which Build-TeamsPhone.ps1 -Pilot
+       and Switch-ToPortedNumbers.ps1 read.
+  Safe to run again: numbers already in pilot-numbers.json are kept, and only missing ones are bought.
+  It never releases numbers. Buying numbers needs at least one Calling Plan license in the tenant;
+  the number allowance is about (Calling Plan licenses x 1.1) + 10.
+.EXAMPLE
+  .\Get-PilotNumbers.ps1                              # dry run
+.EXAMPLE
+  .\Get-PilotNumbers.ps1 -Execute                     # buy and record
+.EXAMPLE
+  .\Get-PilotNumbers.ps1 -Execute -AreaCode 587,825   # try other area codes
+#>
+[CmdletBinding()]
+param(
+  [switch]$Execute,
+  [ValidatePattern('^\d{3}$')][string[]]$AreaCode = @(__AREA_CODES__),
+  [ValidatePattern('^$|^[0-9a-fA-F-]{36}$')][string]$TenantId = '',
+  [switch]$SkipConnect,
+  [switch]$AllowOlderKit,
+  [ValidateRange(1, 60)][int]$PollSeconds = 5
+)
+
+Set-StrictMode -Version 1.0
+$ErrorActionPreference = 'Stop'
+
+$RunId   = 'PIL-{0:yyyyMMdd-HHmmss-fff}' -f (Get-Date)
+$Root    = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+$LogDir  = Join-Path $Root 'logs'
+$SnapDir = Join-Path (Join-Path $Root 'snapshots') $RunId
+$MapFile = Join-Path $Root 'pilot-numbers.json'
+New-Item -ItemType Directory -Force -Path $LogDir, $SnapDir | Out-Null
+Start-Transcript -Path (Join-Path $LogDir "$RunId.log") | Out-Null
+
+$Config = @'
+__CONFIG_JSON__
+'@ | ConvertFrom-Json
+
+$Manifest = [System.Collections.Generic.List[object]]::new()
+
+# Kit fingerprint: catches running a script from an older download next to a newer one.
+$KitStamp = [pscustomobject]@{ fingerprint = '__FINGERPRINT__'; generated = '__GENERATED_ISO__'; script = "$(Split-Path -Leaf $PSCommandPath)" }
+$KitProblem = ''
+$KitAge = 0
+try {
+  $kitFile = Join-Path $Root 'kit-info.json'
+  $gen = [datetime]::Parse($KitStamp.generated, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+  $KitAge = [int]((Get-Date).ToUniversalTime() - $gen.ToUniversalTime()).TotalDays
+  $newer = $true
+  if (Test-Path $kitFile) {
+    $seen = Get-Content $kitFile -Raw | ConvertFrom-Json
+    $seenGen = [datetime]::Parse("$($seen.generated)", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+    if ("$($seen.fingerprint)" -ne $KitStamp.fingerprint -and $seenGen -gt $gen) {
+      $newer = $false
+      $KitProblem = "This script came from an older download ($($gen.ToLocalTime().ToString('yyyy-MM-dd HH:mm')), settings $($KitStamp.fingerprint)) than one already used in this folder ($($seenGen.ToLocalTime().ToString('yyyy-MM-dd HH:mm')), settings $($seen.fingerprint)). Download the kit again so every script has the same settings, or add -AllowOlderKit if you really mean to run this copy."
+    } elseif ($seenGen -gt $gen) { $newer = $false }
+  }
+  if ($newer) { ConvertTo-Json -InputObject $KitStamp | Set-Content -Path $kitFile -Encoding utf8 }
+} catch { }
+
+function Write-Log {
+  param([string]$Level, [string]$Message)
+  $color = @{ INFO='Gray'; OK='Green'; SKIP='DarkGray'; PLAN='Cyan'; WARN='Yellow'; FAIL='Red' }[$Level]
+  Write-Host ('[{0}] [{1}] [{2,-4}] {3}' -f (Get-Date -Format 'HH:mm:ss'), $RunId, $Level, $Message) -ForegroundColor $color
+}
+function Invoke-WithRetry {
+  param([scriptblock]$Script, [string]$What = 'operation', [int]$Max = 5, [int]$BaseSeconds = 5)
+  for ($i = 1; $i -le $Max; $i++) {
+    try { return & $Script } catch {
+      if ($i -eq $Max) { throw }
+      $delay = [math]::Min(60, $BaseSeconds * [math]::Pow(2, $i - 1)) + (Get-Random -Minimum 0 -Maximum 4)
+      Write-Log WARN "$What failed (attempt $i of $Max): $($_.Exception.Message). Retrying in $delay s"
+      Start-Sleep -Seconds $delay
+    }
+  }
+}
+# Polls an order until it leaves the in-progress states. Search reservations last about 10 minutes.
+function Wait-Order {
+  param([string]$OrderId, [string[]]$Done, [int]$Tries = 36)
+  $o = $null
+  for ($i = 0; $i -lt $Tries; $i++) {
+    try { $o = Get-CsOnlineTelephoneNumberOrder -OrderId $OrderId -ErrorAction Stop }
+    catch { Write-Log WARN "Couldn't read order $OrderId : $($_.Exception.Message)"; return $null }
+    if ($o -and "$($o.Status)" -in $Done) { return $o }
+    Start-Sleep -Seconds $PollSeconds
+  }
+  return $o
+}
+# Microsoft sometimes answers a refused order with an error object instead of an error. Turn it into readable text.
+function Get-ErrorText {
+  param($Response)
+  $parts = foreach ($n in 'Code', 'Message', 'Detail', 'Details', 'ErrorCode', 'Error') { $v = $Response.$n; if ($v) { "$n=$(if ($v -is [string]) { $v } else { ConvertTo-Json -InputObject $v -Depth 4 -Compress })" } }
+  if ($parts) { return ($parts -join '; ') }
+  try { return (ConvertTo-Json -InputObject $Response -Depth 4 -Compress) } catch { return "$Response" }
+}
+# Every number in the tenant, with what it can be used for. Paged, because Teams returns 500 at a time.
+function Get-TenantNumbers {
+  $all = [System.Collections.Generic.List[object]]::new(); $skip = 0
+  do {
+    $page = @(Get-CsPhoneNumberAssignment -Top 500 -Skip $skip -ErrorAction SilentlyContinue)
+    foreach ($n in $page) { $all.Add([pscustomobject]@{ n = "$($n.TelephoneNumber)"; caps = @($n.Capability | ForEach-Object { "$_" }); type = "$($n.NumberType)"; assigned = [bool]$n.AssignedPstnTargetId }) }
+    $skip += 500
+  } while ($page.Count -eq 500)
+  return $all
+}
+# The numbers in an order. Microsoft has changed this shape before, so several spellings are tried.
+function Get-OrderNumbers {
+  param($Order)
+  $out = foreach ($prop in 'TelephoneNumber', 'TelephoneNumbers', 'Numbers', 'SearchResults') {
+    foreach ($x in @($Order.$prop)) {
+      if ($null -eq $x) { continue }
+      if ($x -is [string]) { $x; continue }
+      foreach ($q in 'TelephoneNumber', 'Number', 'Value') { if ($x.$q) { "$($x.$q)"; break } }
+    }
+  }
+  @($out | Where-Object { "$_" -match '^\+?\d{8,15}$' } | ForEach-Object { if ("$_" -notmatch '^\+') { "+$_" } else { "$_" } } | Select-Object -Unique)
+}
+$DoneOk = @('Success', 'Completed', 'Succeeded')
+function Save-Map {
+  param($Entries)
+  $doc = [pscustomobject]@{
+    kind = 'teams-pilot-numbers'; org = $Config.tenant.orgName; tenantId = $script:TenantGuid
+    updated = (Get-Date).ToString('o'); trialEnds = "$($Config.pilot.trialEnds)"; numbers = @($Entries)
+  }
+  ConvertTo-Json -InputObject $doc -Depth 6 | Set-Content -Path $MapFile -Encoding utf8
+  @($Entries) | Select-Object real, pilot, label, owner, numberType, source | Export-Csv (Join-Path $Root 'pilot-numbers.csv') -NoTypeInformation
+}
+
+$exitCode = 0
+try {
+  Write-Log INFO "Run $RunId for $($Config.tenant.orgName). Mode: $(if ($Execute) { 'EXECUTE' } else { 'DRY RUN (no changes)' })"
+  if ($KitProblem) { if ($Execute -and -not $AllowOlderKit) { throw $KitProblem } else { Write-Log WARN $KitProblem } }
+  elseif ($KitAge -gt 30) { Write-Log WARN "This script was generated $KitAge days ago (settings $($KitStamp.fingerprint)). If the wizard has changed since, download it again." }
+  else { Write-Log INFO "Settings fingerprint $($KitStamp.fingerprint)" }
+  $have = Get-Module -ListAvailable -Name MicrosoftTeams | Sort-Object Version -Descending | Select-Object -First 1
+  if (-not $have -or $have.Version -lt [version]'6.7.1') { throw 'MicrosoftTeams 6.7.1 or newer is required (number ordering cmdlets). Update-Module MicrosoftTeams' }
+
+  if (-not $SkipConnect) {
+    $tid = @{}; if ($TenantId) { $tid.TenantId = $TenantId }
+    Connect-MicrosoftTeams @tid | Out-Null
+  }
+  $csTenant = Get-CsTenant
+  $script:TenantGuid = "$($csTenant.TenantId)"
+  if ($TenantId -and $script:TenantGuid -ne $TenantId) { throw "Teams is signed in to $($csTenant.DisplayName) ($script:TenantGuid), not $TenantId. Run Disconnect-MicrosoftTeams and try again." }
+  Write-Log INFO "Tenant $($csTenant.DisplayName) ($script:TenantGuid)"
+
+  # 1. What the pilot needs -------------------------------------------
+  $exclude = @($(if ($Config.pilot) { $Config.pilot.exclude }) | Where-Object { $_ })
+  $need = [System.Collections.Generic.List[object]]::new()
+  foreach ($u in $Config.users) {
+    if (-not $u.did) { continue }
+    if ($exclude -contains $u.upn) { Write-Log SKIP "$($u.upn) is left out of the pilot (no pilot number)"; continue }
+    $need.Add([pscustomobject]@{ real=$u.did; kind='user'; owner=$u.upn; label="$($u.name)"; numberType='UserSubscriber' })
+  }
+  if ($Config.aa.enabled -and $Config.aa.did) { $need.Add([pscustomobject]@{ real=$Config.aa.did; kind='resourceAccount'; owner=$Config.aa.raUpn; label="Main line $($Config.aa.name)"; numberType='AutoAttendantToll' }) }
+  foreach ($q in $Config.queues) {
+    if (-not $q.did) { continue }
+    $alt = $q.alt -and $q.alt.enabled
+    # A queue with a schedule is answered by its router (an auto attendant), which holds the number.
+    $need.Add([pscustomobject]@{ real=$q.did; kind='resourceAccount'; owner=$(if ($alt) { $q.alt.raUpn } else { $q.raUpn }); label="Queue $($q.name)$(if ($alt) { ' (router)' })"; numberType=$(if ($alt) { 'AutoAttendantToll' } else { 'CallQueueToll' }) })
+  }
+  if ($need.Count -eq 0) { throw 'Nothing in the plan has a phone number, so the pilot needs no numbers.' }
+
+  # 2. Numbers already recorded ----------------------------------------
+  $entries = [System.Collections.Generic.List[object]]::new()
+  if (Test-Path $MapFile) {
+    Copy-Item $MapFile (Join-Path $SnapDir 'pilot-numbers.before.json')
+    $old = Get-Content $MapFile -Raw | ConvertFrom-Json
+    if ($old.tenantId -and "$($old.tenantId)" -ne $script:TenantGuid) { throw "pilot-numbers.json belongs to tenant $($old.tenantId), not this one ($script:TenantGuid). Move it aside before running." }
+    foreach ($e in @($old.numbers | ForEach-Object { $_ })) {
+      if (-not ($need | Where-Object { $_.real -eq $e.real })) { Write-Log WARN "pilot-numbers.json has $($e.real) -> $($e.pilot), which is no longer in the plan. Kept in the file; release $($e.pilot) when you're done with it."; $entries.Add($e); continue }
+      if (Get-CsPhoneNumberAssignment -TelephoneNumber $e.pilot -ErrorAction SilentlyContinue) { $entries.Add($e) }
+      else { Write-Log WARN "Pilot number $($e.pilot) for $($e.real) is no longer in the tenant (trial ended or released). A new one will be found." }
+    }
+  }
+  $todo = @($need | Where-Object { $n = $_; -not ($entries | Where-Object { $_.real -eq $n.real }) })
+  foreach ($e in $entries) { Write-Log SKIP "$($e.real) already has pilot number $($e.pilot) ($($e.label))" }
+
+  # 3. Free Calling Plan numbers already in the tenant ---------------------
+  # Never hand out a number that's in the plan, even for people left out of the pilot.
+  $realSet = @(@($Config.users.did) + @($Config.queues.did) + @($Config.aa.did) | Where-Object { $_ })
+  $used = @($entries.pilot)
+  # A free number can often serve people or auto attendants/queues; it's matched by what each item needs.
+  # Numbers in the preferred area codes come first.
+  $acRank = { param($num) $i = [array]::IndexOf(@($AreaCode), "$num".Substring(2, [math]::Min(3, [math]::Max(0, "$num".Length - 2)))); if ($i -lt 0) { 99 } else { $i } }
+  $free = [System.Collections.Generic.List[object]]::new()
+  foreach ($x in (Get-TenantNumbers | Where-Object { -not $_.assigned -and $_.type -eq 'CallingPlan' -and $realSet -notcontains $_.n -and $used -notcontains $_.n } | Sort-Object { & $acRank $_.n }, n)) { $free.Add($x) }
+  ConvertTo-Json -InputObject ([pscustomobject]@{ need = @($need); recorded = @($entries); free = @($free) }) -Depth 6 | Set-Content (Join-Path $SnapDir 'before.json') -Encoding utf8
+  Get-ChildItem $SnapDir -Filter *.json | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name } | Set-Content (Join-Path $SnapDir 'SHA256SUMS') -Encoding ascii
+
+  $capOf = { param($numType) if ($numType -like 'UserSubscriber*') { 'UserAssignment' } else { 'VoiceApplicationAssignment' } }
+  $reuse = @{}
+  foreach ($n in $todo) {
+    $cap = & $capOf $n.numberType
+    $pick = $free | Where-Object { $_.caps.Count -eq 0 -or $_.caps -contains $cap } | Select-Object -First 1
+    if ($pick) { $reuse[$n.real] = $pick.n; [void]$free.Remove($pick) }
+  }
+  $buy = @($todo | Where-Object { -not $reuse.ContainsKey($_.real) })
+
+  # 4. Number types Microsoft offers here ---------------------------
+  $country = if ($Config.tenant.usageLocation) { "$($Config.tenant.usageLocation)" } else { 'CA' }
+  $types = @()
+  if ($buy.Count) { $types = @(Get-CsOnlineTelephoneNumberType -Country $country) }
+  $fallback = @{ UserSubscriber = @('UserSubscriber', 'UserSubscriberVoiceAndSms'); AutoAttendantToll = @('AutoAttendantToll', 'CallQueueToll'); CallQueueToll = @('CallQueueToll', 'AutoAttendantToll') }
+  $orderPlan = @{}
+  $short = 0
+  $refusals = [System.Collections.Generic.List[string]]::new()
+  $blocking = [System.Collections.Generic.List[string]]::new()
+  foreach ($n in $buy) {
+    $pick = $fallback[$n.numberType] | ForEach-Object { $want = $_; $types | Where-Object { "$($_.NumberType)" -eq $want } } | Select-Object -First 1
+    if (-not $pick) { $blocking.Add("Microsoft doesn't offer $($n.numberType) numbers in $country to this tenant (offered: $(@($types.NumberType) -join ', ')). Order one in Teams admin center > Voice > Phone numbers > Add, then run again; free numbers are picked up automatically."); continue }
+    $n | Add-Member -NotePropertyName orderType -NotePropertyValue "$($pick.NumberType)" -Force
+    if (-not $orderPlan.ContainsKey("$($pick.NumberType)")) { $orderPlan["$($pick.NumberType)"] = [pscustomobject]@{ Type = $pick; Items = [System.Collections.Generic.List[object]]::new() } }
+    $orderPlan["$($pick.NumberType)"].Items.Add($n)
+  }
+  # Civic address for types that need one: the first office's emergency address (created by the build's Locations step).
+  $civicId = ''
+  if (@($orderPlan.Values | Where-Object { $_.Type.RequiresCivicAddress -or (@($_.Type.AllowedSearchType | ForEach-Object { "$_" }) -notcontains 'AreaCodeSelection' -and @($_.Type.AllowedSearchType | ForEach-Object { "$_" }) -notcontains 'Prefix') }).Count) {
+    $first = @($Config.locations)[0]
+    $civ = if ($first) { Get-CsOnlineLisCivicAddress -ErrorAction SilentlyContinue | Where-Object { $_.Description -eq $first.description } | Select-Object -First 1 }
+    if ($civ) { $civicId = "$($civ.CivicAddressId)" } else { $blocking.Add("Microsoft needs the office's emergency address in Teams before it sells numbers here ('$(if ($first) { $first.description } else { 'no office on the Addresses step' })' isn't there yet). Run: .\Build-TeamsPhone.ps1 -Only Locations (dry run), then .\Build-TeamsPhone.ps1 -Execute -Only Locations, then run this script again.") }
+  }
+
+  # 5. Plan --------------------------------------------------------------
+  Write-Host ''
+  Write-Host 'Your real numbers are only used as labels here. They stay with your current carrier; nothing is ported or reassigned.' -ForegroundColor DarkGray
+  Write-Host "==== Pilot numbers: $($need.Count) needed, $($entries.Count) already recorded, $($reuse.Count) free in the tenant, $($buy.Count) to buy ====" -ForegroundColor White
+  foreach ($n in $todo) {
+    if ($reuse.ContainsKey($n.real)) { Write-Log PLAN "$($n.label): use free number $($reuse[$n.real]) as a stand-in for $($n.real)" }
+    else { Write-Log PLAN "$($n.label): buy a new $($n.orderType) number (area code $($AreaCode -join ' / ')) as a stand-in for $($n.real)" }
+  }
+  if ($blocking.Count) { $blocking | ForEach-Object { Write-Log FAIL $_ }; throw "Pre-flight found $($blocking.Count) problem(s). Nothing was changed." }
+  if ($todo.Count -eq 0) { Write-Log OK 'Every number in the plan already has a pilot number.' }
+  if (-not $Execute) { Write-Log INFO 'Dry run complete. Run again with -Execute to get these numbers.' }
+  else {
+    if ($todo.Count -gt 0) {
+      $answer = Read-Host "This buys $($buy.Count) number(s) and records $($todo.Count). Type EXACTLY: I CONFIRM CHANGE"
+      if ($answer -cne 'I CONFIRM CHANGE') { throw 'Confirmation phrase not entered. Nothing was changed.' }
+    }
+
+    # 6. Record reused numbers -----------------------------------------
+    foreach ($n in $todo | Where-Object { $reuse.ContainsKey($_.real) }) {
+      $entries.Add([pscustomobject]@{ real=$n.real; pilot=$reuse[$n.real]; kind=$n.kind; owner=$n.owner; label=$n.label; numberType=$n.numberType; source='existing'; orderId=''; acquired=(Get-Date).ToString('o') })
+      Write-Log OK "$($n.label): $($n.real) -> $($reuse[$n.real]) (free number already in the tenant)"
+    }
+    Save-Map $entries
+
+    # 7. Search and buy, one order per number type and area code ---------
+    $stopBuying = $false
+    foreach ($k in $orderPlan.Keys) {
+      if ($stopBuying) { break }
+      $grp = $orderPlan[$k]; $queue = [System.Collections.Generic.Queue[object]]::new([object[]]@($grp.Items))
+      $search = @($grp.Type.AllowedSearchType | ForEach-Object { "$_" })
+      # Some number types can only be searched by address (Microsoft picks numbers near the office), so one search is enough.
+      $byArea = ($search -contains 'AreaCodeSelection') -or ($search -contains 'Prefix')
+      if (-not $byArea) { Write-Log INFO "$k numbers are found by the office address here, so the area code can't be chosen." }
+      foreach ($ac in $(if ($byArea) { $AreaCode } else { @($AreaCode[0]) })) {
+        if ($queue.Count -eq 0 -or $stopBuying) { break }
+        $p = @{ Name = "Pilot $RunId $k $ac"; Description = "Teams Phone pilot for $($Config.tenant.orgName)"; Country = $country; NumberType = $k; Quantity = $queue.Count }
+        if ($search -contains 'AreaCodeSelection') { $p.AreaCode = [int]$ac }
+        elseif ($search -contains 'Prefix') { $p.NumberPrefix = [int]("1$ac") }
+        if ($civicId -and ($grp.Type.RequiresCivicAddress -or -not ($p.ContainsKey('AreaCode') -or $p.ContainsKey('NumberPrefix')))) { $p.CivicAddressId = $civicId }
+        Write-Log INFO "Searching for $($queue.Count) $k number(s) $(if ($byArea) { "in $ac" } else { "near the office address" })"
+        $resp = $null
+        try { $resp = Invoke-WithRetry -Max 2 -What "number search ($k, $ac)" -Script { New-CsOnlineTelephoneNumberOrder @p -ErrorAction Stop } }
+        catch { $refusals.Add("$k in $ac : $($_.Exception.Message)"); Write-Log FAIL "Microsoft refused the $k number search in $ac : $($_.Exception.Message)"; continue }
+        $orderId = "$(@($resp)[0])"
+        if ($orderId -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') {
+          $why = Get-ErrorText @($resp)[0]
+          $refusals.Add("$k in $ac : $why")
+          Write-Log FAIL "Microsoft refused the $k number search in $ac (nothing ordered): $why"
+          continue
+        }
+        $o = Wait-Order -OrderId $orderId -Done (@('Reserved', 'Error', 'Expired', 'Cancelled', 'Failed') + $DoneOk)
+        if (-not $o -or "$($o.Status)" -ne 'Reserved') {
+          Write-Log WARN "No $k numbers available in $ac (status $(if ($o) { "$($o.Status) / $($o.ErrorCode)" } else { 'unknown' }))"
+          try { Clear-CsOnlineTelephoneNumberOrder -OrderId $orderId -ErrorAction SilentlyContinue | Out-Null } catch { }
+          continue
+        }
+        $nums = @(Get-OrderNumbers $o)
+        $before = @(Get-TenantNumbers | ForEach-Object { $_.n })
+        Write-Log INFO "Reserved $(if ($nums.Count) { $nums -join ', ' } else { "$($o.Quantity) number(s)" }) (order $orderId). Buying now; reservations expire after about 10 minutes."
+        Invoke-WithRetry -What "purchase of order $orderId" -Script { Complete-CsOnlineTelephoneNumberOrder -OrderId $orderId | Out-Null }
+        $done = Wait-Order -OrderId $orderId -Done (@('Error', 'Failed', 'Expired', 'Cancelled') + $DoneOk)
+        $ok = $done -and "$($done.Status)" -in $DoneOk
+        # Which numbers arrived: the order's own list, else whatever is new in the tenant (it can take a minute to show).
+        $new = @()
+        for ($try = 0; $try -lt 12 -and $new.Count -eq 0; $try++) {
+          $new = @(Get-TenantNumbers | Where-Object { $before -notcontains $_.n } | ForEach-Object { $_.n })
+          if ($new.Count -eq 0) { Start-Sleep -Seconds $PollSeconds }
+        }
+        if (-not $nums.Count -or -not @($nums | Where-Object { $new -contains $_ }).Count) { if ($new.Count) { $nums = $new } }
+        if (-not $ok -and $new.Count -eq 0) {
+          Write-Log FAIL "Order $orderId ended as $(if ($done) { "$($done.Status) / $($done.ErrorCode)" } else { 'unknown' }) and no new number appeared. Check Teams admin center > Voice > Phone numbers > Order history."
+          $stopBuying = $true; break
+        }
+        if ($nums.Count -eq 0) {
+          # Something was bought but we can't tell which number. Stop rather than risk buying more.
+          Write-Log FAIL "Order $orderId succeeded, but the new number isn't visible yet. Stopping so nothing more is bought. Run this script again in a few minutes; it picks up free numbers in the tenant."
+          $stopBuying = $true; break
+        }
+        $Manifest.Add([pscustomobject]@{ type='pilotNumberOrder'; orderId=$orderId; numbers=@($nums) })
+        foreach ($num in $nums) {
+          if ($queue.Count -eq 0) { Write-Log WARN "Order $orderId returned more numbers than asked for; $num stays unassigned"; continue }
+          $n = $queue.Dequeue()
+          $entries.Add([pscustomobject]@{ real=$n.real; pilot=$num; kind=$n.kind; owner=$n.owner; label=$n.label; numberType=$k; source='bought'; orderId=$orderId; acquired=(Get-Date).ToString('o') })
+          Write-Log OK "$($n.label): $($n.real) -> $num"
+        }
+        Save-Map $entries   # after every order, so a later failure keeps what was bought
+      }
+      if ($queue.Count) { $short += $queue.Count; Write-Log FAIL "Couldn't get $($queue.Count) $k number(s) in area code(s) $($AreaCode -join ', '): $(@($queue | ForEach-Object { $_.label }) -join ', ')" }
+    }
+    Save-Map $entries
+  }
+  if ($Execute -and $free.Count) {
+    Write-Log INFO "Unassigned Calling Plan numbers left in the tenant (not used by this pilot): $(@($free.n) -join ', ')"
+    Write-Log INFO "  If you don't need them, release them (can't be undone): New-CsOnlineTelephoneNumberReleaseOrder -TelephoneNumber `"$(@($free.n) -join ',')`""
+  }
+  if ($short) {
+    $exitCode = 1
+    if (@($refusals | Where-Object { $_ -match '1123|customer verification' }).Count) {
+      Write-Log WARN 'Microsoft needs its business check (Know Your Customer) approved before it sells or ports numbers. Nothing was bought.'
+      Write-Log WARN '  Teams admin center > Voice > Service configuration > Know Your Customer > Add KYC information.'
+      Write-Log WARN '  You need: a company email on your own domain, the legal company name, Canadian Business Number (9 digits), head office address,'
+      Write-Log WARN '  and two PDFs dated in the last 12 months: a government business registration and a paid domain registration receipt.'
+      Write-Log WARN '  Review usually takes up to 3 business days. Run this script again once the status shows Approved.'
+    }
+    elseif ($refusals.Count) {
+      Write-Log WARN 'Microsoft refused the number searches, so nothing was bought. The usual causes:'
+      Write-Log WARN '  1. No Calling Plan license in the tenant yet (trial or paid). Microsoft 365 admin center > Billing > Your products should list Teams Phone with Calling Plan (or a Calling Plan).'
+      Write-Log WARN '  2. The number allowance is used up, or service numbers need a few more Teams Phone licenses.'
+      Write-Log WARN '  3. The number type isn''t sold in that area code. Try Teams admin center > Voice > Phone numbers > Add to see what it offers; numbers you add there are picked up next run.'
+      Write-Log WARN "Microsoft's answer: $($refusals[0])"
+    }
+    Write-Log WARN "Run again with other area codes (-AreaCode 587,825), or add numbers in Teams admin center > Voice > Phone numbers > Add and run again. Free numbers are picked up automatically."
+  }
+}
+catch {
+  Write-Log FAIL $_.Exception.Message
+  $exitCode = 1
+}
+finally {
+  ConvertTo-Json -InputObject @($Manifest) -Depth 6 | Set-Content (Join-Path $SnapDir 'manifest.json') -Encoding utf8
+  if (Test-Path $MapFile) {
+    Write-Host ''
+    Write-Host '==== Pilot numbers (pilot-numbers.json) ====' -ForegroundColor White
+    @((Get-Content $MapFile -Raw | ConvertFrom-Json).numbers | ForEach-Object { $_ }) | Format-Table label, real, pilot, numberType, source -AutoSize | Out-String | Write-Host
+  }
+  Write-Host 'Next:'
+  Write-Host '  1. .\Build-TeamsPhone.ps1 -Pilot             (dry run on the pilot numbers)'
+  Write-Host '  2. .\Build-TeamsPhone.ps1 -Pilot -Execute    (build it)'
+  Write-Host '  3. Load pilot-numbers.json on the wizard''s Numbers step, then work through the pilot test plan.'
+  if ($Config.pilot -and $Config.pilot.trialEnds) { Write-Host "  Trial licenses end $($Config.pilot.trialEnds). Numbers taken on a trial can be released when it ends, so swap to the ported numbers (or convert to paid) before then." -ForegroundColor Yellow }
+  Write-Host "Log: $(Join-Path $LogDir "$RunId.log")"
+  Stop-Transcript | Out-Null
+}
+exit $exitCode

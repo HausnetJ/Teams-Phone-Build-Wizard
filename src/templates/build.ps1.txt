@@ -1,0 +1,948 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+  Builds Microsoft Teams Phone for __ORG__ with the Teams Phone Build Wizard.
+.DESCRIPTION
+  Generated __GENERATED__ by the Teams Phone Build Wizard.
+  Default mode is a DRY RUN: it connects, checks, snapshots and prints the plan, and changes nothing.
+  Pass -Execute and type the confirmation phrase to apply. Every step checks whether it is already
+  done first, so the script is safe to run again (for example after numbers arrive).
+.EXAMPLE
+  .\Build-TeamsPhone.ps1                                   # dry run
+.EXAMPLE
+  .\Build-TeamsPhone.ps1 -Execute                          # apply everything
+.EXAMPLE
+  .\Build-TeamsPhone.ps1 -Execute -Only Users,Queues,AutoAttendant   # re-run after numbers arrive
+.EXAMPLE
+  .\Build-TeamsPhone.ps1 -Pilot -Execute                  # build on the temporary numbers in pilot-numbers.json
+#>
+[CmdletBinding()]
+param(
+  [switch]$Execute,
+  [ValidateSet('Licenses','Locations','Policies','DialPlan','Users','Queues','AutoAttendant','Verify')]
+  [string[]]$Only,
+  [ValidatePattern('^$|^[0-9a-fA-F-]{36}$')][string]$TenantId = '',
+  [switch]$SkipConnect,
+  [switch]$AllowOlderKit,
+  [switch]$Pilot
+)
+
+Set-StrictMode -Version 1.0
+$ErrorActionPreference = 'Stop'
+# Clean up a setting an earlier version of this script left in the PowerShell window (it broke some Teams cmdlets).
+if ($PSDefaultParameterValues.ContainsKey('*:ErrorAction')) { $PSDefaultParameterValues.Remove('*:ErrorAction') }
+
+$RunId   = 'TPM-{0:yyyyMMdd-HHmmss-fff}' -f (Get-Date)
+$Root    = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+$LogDir  = Join-Path $Root 'logs'
+$SnapDir = Join-Path (Join-Path $Root 'snapshots') $RunId
+New-Item -ItemType Directory -Force -Path $LogDir, $SnapDir | Out-Null
+Start-Transcript -Path (Join-Path $LogDir "$RunId.log") | Out-Null
+
+$Config = @'
+__CONFIG_JSON__
+'@ | ConvertFrom-Json
+
+$Results  = [System.Collections.Generic.List[object]]::new()
+$Manifest = [System.Collections.Generic.List[object]]::new()   # everything this run changed, read by Rollback-TeamsPhone.ps1
+$Pending  = [System.Collections.Generic.List[string]]::new()   # work that could not be done yet
+$Inv      = [System.Globalization.CultureInfo]::InvariantCulture
+$AppIdAA  = 'ce933385-9390-45d1-9512-c8d228074e07'
+$AppIdCQ  = '11cd3e2e-fccb-42ad-ad00-878b93575e07'
+
+# ---------------------------------------------------------------- helpers
+# Kit fingerprint: catches running a script from an older download next to a newer one.
+$KitStamp = [pscustomobject]@{ fingerprint = '__FINGERPRINT__'; generated = '__GENERATED_ISO__'; script = "$(Split-Path -Leaf $PSCommandPath)" }
+$KitProblem = ''
+$KitAge = 0
+try {
+  $kitFile = Join-Path $Root 'kit-info.json'
+  $gen = [datetime]::Parse($KitStamp.generated, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+  $KitAge = [int]((Get-Date).ToUniversalTime() - $gen.ToUniversalTime()).TotalDays
+  $newer = $true
+  if (Test-Path $kitFile) {
+    $seen = Get-Content $kitFile -Raw | ConvertFrom-Json
+    $seenGen = [datetime]::Parse("$($seen.generated)", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+    if ("$($seen.fingerprint)" -ne $KitStamp.fingerprint -and $seenGen -gt $gen) {
+      $newer = $false
+      $KitProblem = "This script came from an older download ($($gen.ToLocalTime().ToString('yyyy-MM-dd HH:mm')), settings $($KitStamp.fingerprint)) than one already used in this folder ($($seenGen.ToLocalTime().ToString('yyyy-MM-dd HH:mm')), settings $($seen.fingerprint)). Download the kit again so every script has the same settings, or add -AllowOlderKit if you really mean to run this copy."
+    } elseif ($seenGen -gt $gen) { $newer = $false }
+  }
+  if ($newer) { ConvertTo-Json -InputObject $KitStamp | Set-Content -Path $kitFile -Encoding utf8 }
+} catch { }
+
+function Write-Log {
+  param([string]$Level, [string]$Message)
+  $color = @{ INFO='Gray'; OK='Green'; SKIP='DarkGray'; PLAN='Cyan'; WARN='Yellow'; FAIL='Red' }[$Level]
+  Write-Host ('[{0}] [{1}] [{2,-4}] {3}' -f (Get-Date -Format 'HH:mm:ss'), $RunId, $Level, $Message) -ForegroundColor $color
+}
+
+function Invoke-Step {
+  # Runs one idempotent step. $Test returns $true when the step is already done.
+  param([string]$Section, [string]$Name, [scriptblock]$Test, [scriptblock]$Action, [switch]$Critical)
+  if ($Only -and $Section -notin $Only) { return }
+  try {
+    if ($Test -and (& $Test)) {
+      Write-Log SKIP "$Name (already in place)"
+      $Results.Add([pscustomobject]@{ Section=$Section; Step=$Name; Status='Skipped'; Error='' }); return
+    }
+    if (-not $Execute) {
+      Write-Log PLAN "WOULD: $Name"
+      $Results.Add([pscustomobject]@{ Section=$Section; Step=$Name; Status='Planned'; Error='' }); return
+    }
+    & $Action
+    Write-Log OK $Name
+    $Results.Add([pscustomobject]@{ Section=$Section; Step=$Name; Status='Done'; Error='' })
+  } catch {
+    Write-Log FAIL "$Name :: $($_.Exception.Message)"
+    $Results.Add([pscustomobject]@{ Section=$Section; Step=$Name; Status='Failed'; Error=$_.Exception.Message })
+    if ($Critical) { throw "Critical step failed: $Name. Stopping run $RunId." }
+  }
+}
+
+function Invoke-WithRetry {
+  # Exponential backoff with jitter, for directory and licensing propagation delays.
+  param([scriptblock]$Script, [string]$What = 'operation', [int]$Max = 6, [int]$BaseSeconds = 5)
+  for ($i = 1; $i -le $Max; $i++) {
+    try {
+      # Some Teams and Graph cmdlets print an error and carry on instead of stopping. Count those as failures too.
+      $errorsBefore = $global:Error.Count
+      $out = & $Script
+      if ($global:Error.Count -gt $errorsBefore) { throw $global:Error[0] }
+      return $out
+    } catch {
+      # Problems that waiting won't fix: stop retrying and say what to do.
+      if ("$($_.Exception.Message)" -match 'disclaimer is not accepted') {
+        throw "Your organization hasn't accepted Microsoft's emergency calling (911) terms for $($Config.tenant.usageLocation). Read them with: Get-CsOnlineEnhancedEmergencyServiceDisclaimer -CountryOrRegion $($Config.tenant.usageLocation)  then accept with: Set-CsOnlineEnhancedEmergencyServiceDisclaimer -CountryOrRegion $($Config.tenant.usageLocation)  and run this script again."
+      }
+      if ($i -eq $Max) { throw }
+      $delay = [math]::Min(120, $BaseSeconds * [math]::Pow(2, $i - 1)) + (Get-Random -Minimum 0 -Maximum 4)
+      Write-Log WARN "$What failed (attempt $i of $Max): $($_.Exception.Message). Retrying in $delay s"
+      Start-Sleep -Seconds $delay
+    }
+  }
+}
+
+function Save-Snapshot {
+  param([string]$Name, $Object)
+  ConvertTo-Json -InputObject $Object -Depth 12 | Set-Content -Path (Join-Path $SnapDir "$Name.json") -Encoding utf8
+}
+
+$SkuTable = @{}
+function Get-SkuId {
+  param([string]$Part)
+  if (-not $SkuTable.ContainsKey($Part)) { throw "License '$Part' is not in this tenant. List yours with: Get-MgSubscribedSku | Select SkuPartNumber" }
+  return $SkuTable[$Part].SkuId
+}
+
+function Get-UserObjectId {
+  param([string]$Upn)
+  $u = Get-MgUser -UserId $Upn -Property id -ErrorAction SilentlyContinue
+  if (-not $u) { throw "User $Upn not found in Entra ID" }
+  return $u.Id
+}
+
+function Get-GroupObjectId {
+  param([string]$Mail)
+  $g = Get-MgGroup -Filter "mail eq '$Mail'" -Property id -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $g) { throw "Microsoft 365 group $Mail not found. Create it before running (needed for shared voicemail)." }
+  return $g.Id
+}
+
+function Test-NumberInTenant {
+  param([string]$Number)
+  if ($Config.tenant.pstn -eq 'DirectRouting') { return $true }
+  return [bool](Get-CsPhoneNumberAssignment -TelephoneNumber $Number -ErrorAction SilentlyContinue)
+}
+
+function Get-QueueByName {
+  param([string]$QueueName)
+  Get-CsCallQueue -NameFilter $QueueName -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $QueueName } | Select-Object -First 1
+}
+
+function Get-AAByName {
+  param([string]$AAName)
+  Get-CsAutoAttendant -NameFilter $AAName -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $AAName } | Select-Object -First 1
+}
+
+function New-CallTarget {
+  param([string]$Type, [string]$Value)
+  switch ($Type) {
+    { $_ -in 'Queue', 'QueueDirect' } {
+      $cfgQ = $Config.queues | Where-Object { $_.name -eq $Value } | Select-Object -First 1
+      if (-not $cfgQ) { throw "Queue '$Value' is not in the wizard config" }
+      # A queue with schedule-based routing is reached through its router, except by the router itself.
+      $raUpn = if ($Type -eq 'Queue' -and $cfgQ.alt -and $cfgQ.alt.enabled) { $cfgQ.alt.raUpn } else { $cfgQ.raUpn }
+      $ra = Get-CsOnlineApplicationInstance -Identity $raUpn
+      return New-CsAutoAttendantCallableEntity -Identity $ra.ObjectId -Type ApplicationEndpoint
+    }
+    'User'      { return New-CsAutoAttendantCallableEntity -Identity (Get-UserObjectId $Value) -Type User }
+    'Voicemail' { return New-CsAutoAttendantCallableEntity -Identity (Get-GroupObjectId $Value) -Type SharedVoicemail -EnableTranscription }
+    'External'  { return New-CsAutoAttendantCallableEntity -Identity "tel:$Value" -Type ExternalPstn }
+    default     { throw "Unknown call target type '$Type'" }
+  }
+}
+
+function New-RoutingOption {
+  param([string]$Action, [string]$Target)
+  if ($Action -eq 'Disconnect') { return New-CsAutoAttendantMenuOption -Action DisconnectCall -DtmfResponse Automatic }
+  return New-CsAutoAttendantMenuOption -Action TransferCallToTarget -DtmfResponse Automatic -CallTarget (New-CallTarget $Action $Target)
+}
+
+# New resource accounts take 5-30 minutes to show up in Entra ID and Teams. Wait for them before licensing,
+# numbering or linking them. If they still aren't there, stop cleanly: everything done so far is kept and
+# re-running the script picks up where it left off.
+function Wait-ResourceAccounts {
+  param([string[]]$Upns, [int]$Minutes = 30)
+  $Upns = @($Upns | Where-Object { $_ })
+  if (-not $Execute -or -not $Upns.Count) { return }
+  $deadline = (Get-Date).AddMinutes($Minutes)
+  $first = $true
+  for ($check = 0; ; $check++) {
+    $waiting = @($Upns | Where-Object {
+      -not (Get-MgUser -UserId $_ -Property id -ErrorAction SilentlyContinue) -or -not (Get-CsOnlineApplicationInstance -Identity $_ -ErrorAction SilentlyContinue)
+    })
+    if (-not $waiting.Count) { if (-not $first) { Write-Log OK 'All resource accounts are ready' }; return }
+    if ((Get-Date) -gt $deadline -or $check -ge ($Minutes * 2)) {
+      throw "These resource accounts still haven't synced after $Minutes minutes: $($waiting -join ', '). Nothing is wrong; Microsoft is slow today. Run the same command again later. Finished steps are skipped."
+    }
+    if ($first) { Write-Log INFO "Waiting for new resource account(s) to sync: $($waiting -join ', '). This usually takes 5-30 minutes; checking every 30 seconds." }
+    $first = $false
+    Start-Sleep -Seconds 30
+  }
+}
+
+# The name Teams shows on transferred calls: the wizard's "Shown to callers as", else the queue / main line name.
+function Get-ShownName { param($Item, [string]$Fallback) if ($Item -and "$($Item.displayName)".Trim()) { return "$($Item.displayName)".Trim() }; return $Fallback }
+
+function Set-ResourceAccount {
+  param([string]$Upn, [string]$DisplayName, [string]$Kind, [string]$Number, [string]$Section, [string]$ExtraSku = '', [string]$LocationId = '', [string]$ShownName = '')
+  if ($Only -and $Section -notin $Only) { return }
+  $appId = if ($Kind -eq 'AA') { $AppIdAA } else { $AppIdCQ }
+  Invoke-Step $Section "Resource account $Upn" -Critical -Test {
+    [bool](Get-CsOnlineApplicationInstance -Identity $Upn -ErrorAction SilentlyContinue)
+  } -Action {
+    New-CsOnlineApplicationInstance -UserPrincipalName $Upn -ApplicationId $appId -DisplayName $DisplayName | Out-Null
+    $Manifest.Add([pscustomobject]@{ type='resourceAccount'; upn=$Upn })
+  }
+  if ($ShownName) {
+    $DisplayName = $ShownName
+    Invoke-Step $Section "Name shown to callers for $($Upn): '$DisplayName'" -Test {
+      $ra = Get-CsOnlineApplicationInstance -Identity $Upn -ErrorAction SilentlyContinue
+      (-not $ra) -or "$($ra.DisplayName)" -eq $DisplayName
+    } -Action {
+      $ra = Get-CsOnlineApplicationInstance -Identity $Upn -ErrorAction SilentlyContinue
+      $old = "$($ra.DisplayName)"
+      Invoke-WithRetry -What "rename $Upn" -Script { Set-CsOnlineApplicationInstance -Identity $Upn -ApplicationId $appId -DisplayName $DisplayName | Out-Null }
+      $Manifest.Add([pscustomobject]@{ type='raName'; upn=$Upn; appId=$appId; old=$old })
+    }
+  }
+  Invoke-Step $Section "Usage location and Resource Account license for $Upn" -Test {
+    $mu = Get-MgUser -UserId $Upn -Property usageLocation -ErrorAction SilentlyContinue
+    $lic = Get-MgUserLicenseDetail -UserId $Upn -ErrorAction SilentlyContinue
+    $mu -and $mu.UsageLocation -eq $Config.tenant.usageLocation -and (@($lic.SkuId) -contains (Get-SkuId $Config.tenant.raSku))
+  } -Action {
+    Invoke-WithRetry -What "usage location for $Upn" -Script { Update-MgUser -UserId $Upn -UsageLocation $Config.tenant.usageLocation -ErrorAction Stop }
+    Invoke-WithRetry -What "license for $Upn" -Script { Set-MgUserLicense -UserId $Upn -AddLicenses @(@{ SkuId = (Get-SkuId $Config.tenant.raSku) }) -RemoveLicenses @() -ErrorAction Stop | Out-Null }
+    $Manifest.Add([pscustomobject]@{ type='license'; upn=$Upn; sku=$Config.tenant.raSku })
+  }
+  if ($ExtraSku) {
+    Invoke-Step $Section "License $ExtraSku for $Upn (pays for outbound calls)" -Test {
+      @((Get-MgUserLicenseDetail -UserId $Upn -ErrorAction SilentlyContinue).SkuId) -contains (Get-SkuId $ExtraSku)
+    } -Action {
+      Set-MgUserLicense -UserId $Upn -AddLicenses @(@{ SkuId = (Get-SkuId $ExtraSku) }) -RemoveLicenses @() | Out-Null
+      $Manifest.Add([pscustomobject]@{ type='license'; upn=$Upn; sku=$ExtraSku })
+    }
+  }
+  if ($Number) {
+    if ($Execute -and -not (Test-NumberInTenant $Number)) {
+      Write-Log WARN "$Number is not in the tenant yet; skipped for $Upn"
+      $Pending.Add("Assign $Number to resource account $Upn after it arrives (re-run with -Only $Section)"); return
+    }
+    Invoke-Step $Section "Assign $Number to $Upn" -Test {
+      $ra = Get-CsOnlineApplicationInstance -Identity $Upn -ErrorAction SilentlyContinue
+      $ra -and (("$($ra.PhoneNumber)" -replace '^tel:', '') -eq $Number)
+    } -Action {
+      Invoke-WithRetry -What "number assignment for $Upn" -Script {
+        $na = @{ Identity = $Upn; PhoneNumber = $Number; PhoneNumberType = $Config.tenant.pstn }
+        if ($LocationId) { $na.LocationId = $LocationId }
+        Set-CsPhoneNumberAssignment @na
+      }
+      $Manifest.Add([pscustomobject]@{ type='number'; upn=$Upn; number=$Number; numberType=$Config.tenant.pstn })
+    }
+  }
+}
+
+# ---------------------------------------------------------------- pilot
+# -Pilot swaps every real number in the plan for its temporary number from pilot-numbers.json
+# (Get-PilotNumbers.ps1). Anything without a pilot number is built without a number for now.
+$PilotFile = Join-Path $Root 'pilot-numbers.json'
+$PilotNumbers = @()
+if (Test-Path $PilotFile) { $PilotNumbers = @((Get-Content $PilotFile -Raw | ConvertFrom-Json).numbers | ForEach-Object { "$($_.pilot)" }) }
+$PilotNotes = [System.Collections.Generic.List[string]]::new()
+$PilotError = ''
+if ($Pilot) {
+  $PilotMap = @{}
+  if (-not (Test-Path $PilotFile)) { $PilotError = 'Pilot mode needs pilot-numbers.json next to this script. Run .\Get-PilotNumbers.ps1 -Execute first.' }
+  else {
+    foreach ($e in @((Get-Content $PilotFile -Raw | ConvertFrom-Json).numbers | ForEach-Object { $_ })) { if ($e.real -and $e.pilot) { $PilotMap["$($e.real)"] = "$($e.pilot)" } }
+  }
+  $pilotOut = @($(if ($Config.pilot) { $Config.pilot.exclude }) | Where-Object { $_ })
+  function Get-PilotNumber([string]$Real, [string]$What) {
+    if (-not $Real) { return '' }
+    if ($PilotMap.ContainsKey($Real)) { return $PilotMap[$Real] }
+    $script:PilotNotes.Add("$What ($Real) has no pilot number, so it's built without one for now.")
+    return ''
+  }
+  foreach ($u in $Config.users) {
+    if ($u.did -and $pilotOut -contains $u.upn) { $PilotNotes.Add("$($u.upn) is left out of the pilot, so has no number in it."); $u.did = ''; continue }
+    $u.did = Get-PilotNumber $u.did $u.upn
+  }
+  foreach ($q in $Config.queues) { $q.did = Get-PilotNumber $q.did "Queue $($q.name)" }
+  if ($Config.aa.enabled) { $Config.aa.did = Get-PilotNumber $Config.aa.did "Main line $($Config.aa.name)" }
+  # Pilot numbers come from Microsoft, so they're Calling Plan numbers whatever the final carrier setup is.
+  $Config.tenant.pstn = 'CallingPlan'
+}
+
+# ---------------------------------------------------------------- run
+$exitCode = 0
+try {
+  Write-Log INFO "Run $RunId for $($Config.tenant.orgName). Mode: $(if ($Execute) { 'EXECUTE' } else { 'DRY RUN (no changes)' })$(if ($Pilot) { ' on PILOT numbers' })"
+  if ($KitProblem) { if ($Execute -and -not $AllowOlderKit) { throw $KitProblem } else { Write-Log WARN $KitProblem } }
+  elseif ($KitAge -gt 30) { Write-Log WARN "This script was generated $KitAge days ago (settings $($KitStamp.fingerprint)). If the wizard has changed since, download it again." }
+  else { Write-Log INFO "Settings fingerprint $($KitStamp.fingerprint)" }
+  if ($PilotError) { throw $PilotError }
+  foreach ($n in $PilotNotes) { Write-Log WARN $n }
+
+  # 1. Modules ----------------------------------------------------------
+  $needed = @(
+    @{ Name = 'MicrosoftTeams'; Min = '6.0.0' },
+    @{ Name = 'Microsoft.Graph.Authentication'; Min = '2.0.0' },
+    @{ Name = 'Microsoft.Graph.Users'; Min = '2.0.0' },
+    @{ Name = 'Microsoft.Graph.Users.Actions'; Min = '2.0.0' },
+    @{ Name = 'Microsoft.Graph.Groups'; Min = '2.0.0' },
+    @{ Name = 'Microsoft.Graph.Identity.DirectoryManagement'; Min = '2.0.0' }
+  )
+  foreach ($m in $needed) {
+    $have = Get-Module -ListAvailable -Name $m.Name | Sort-Object Version -Descending | Select-Object -First 1
+    if (-not $have -or $have.Version -lt [version]$m.Min) {
+      throw "Module $($m.Name) $($m.Min) or newer is required. Install it with: Install-Module $($m.Name) -Scope CurrentUser"
+    }
+  }
+
+  # 2. Connect ----------------------------------------------------------
+  if (-not $SkipConnect) {
+    $tid = @{}; if ($TenantId) { $tid.TenantId = $TenantId }
+    Connect-MicrosoftTeams @tid | Out-Null
+    Connect-MgGraph -Scopes 'User.ReadWrite.All', 'Organization.Read.All', 'Group.Read.All' -NoWelcome @tid
+  }
+  # Teams and Graph must be signed in to the same tenant (Graph can silently reuse an older sign-in).
+  $csTenant = Get-CsTenant -ErrorAction SilentlyContinue
+  $mgCtx = Get-MgContext
+  if (-not $mgCtx) { throw 'Microsoft Graph is not signed in.' }
+  if ($TenantId -and "$($mgCtx.TenantId)" -ne $TenantId) { throw "Microsoft Graph is signed in to tenant $($mgCtx.TenantId), not $TenantId. Run Disconnect-MgGraph and try again." }
+  if ($csTenant -and "$($csTenant.TenantId)" -ne "$($mgCtx.TenantId)") {
+    throw "Teams is signed in to $($csTenant.DisplayName) ($($csTenant.TenantId)) but Microsoft Graph is signed in to tenant $($mgCtx.TenantId) as $($mgCtx.Account). Run Disconnect-MgGraph and Disconnect-MicrosoftTeams, then run this script again with -TenantId <customer tenant ID> and sign in with an account in the customer's tenant."
+  }
+  Write-Log INFO "Tenant $(if ($csTenant) { $csTenant.DisplayName } else { '' }) ($($mgCtx.TenantId)); Graph account $($mgCtx.Account)"
+
+  Get-MgSubscribedSku -All | ForEach-Object { $SkuTable[$_.SkuPartNumber] = $_ }
+
+  # 3. Pre-flight checks -----------------------------------------------
+  $blocking = [System.Collections.Generic.List[string]]::new()
+  $userSkuParts = @($Config.tenant.userSkus -split '[,;\s]+' | Where-Object { $_ })
+  # Shared Calling: people without their own number need Teams Phone only and use the main line's number.
+  $Shared = [bool]$Config.tenant.sharedCalling
+  $sharedSkuParts = @("$($Config.tenant.sharedSkus)" -split '[,;\s]+' | Where-Object { $_ })
+  function Get-UserSkuParts($usr) { if ($Shared -and -not $usr.did) { return $sharedSkuParts } return $userSkuParts }
+  $sharedUsers = @($Config.users | Where-Object { $Shared -and -not $_.did })
+  if ($Shared -and -not $Config.aa.enabled) { $blocking.Add('Shared Calling needs the auto attendant (Main line step): its number is the one people share.') }
+  if ($Shared -and $Config.tenant.raPaygSku -and -not $SkuTable.ContainsKey($Config.tenant.raPaygSku)) { $blocking.Add("Pay-as-you-go calling plan $($Config.tenant.raPaygSku) for the main line isn't in the tenant yet.") }
+  $cbQueues = @($Config.queues | Where-Object { $_.callbackAs })
+  if ($cbQueues.Count -and $Config.tenant.pstn -eq 'CallingPlan') {
+    if (-not $Config.tenant.raPaygSku) { $blocking.Add("Agents calling back as $(@($cbQueues.name) -join ', '): the queue's resource account needs the pay-as-you-go Calling Plan. Add its code on the Tenant step.") }
+    elseif (-not $SkuTable.ContainsKey($Config.tenant.raPaygSku)) { $blocking.Add("Pay-as-you-go calling plan $($Config.tenant.raPaygSku) (for agents calling back as $(@($cbQueues.name) -join ', ')) isn't in the tenant yet.") }
+  }
+  $raCount = @($Config.queues).Count + @($Config.queues | Where-Object { $_.alt -and $_.alt.enabled }).Count + $(if ($Config.aa.enabled) { 1 } else { 0 })
+  # Only the licenses someone in this plan actually gets (with Shared Calling, nobody may need a Calling Plan).
+  $neededParts = @(@($Config.users | ForEach-Object { Get-UserSkuParts $_ }) + @($Config.tenant.raSku) | Where-Object { $_ } | Select-Object -Unique)
+  foreach ($part in $neededParts) {
+    if (-not $SkuTable.ContainsKey($part)) { $blocking.Add("License $part not found in tenant"); continue }
+    $s = $SkuTable[$part]
+    $free = $s.PrepaidUnits.Enabled - $s.ConsumedUnits
+    $want = if ($part -eq $Config.tenant.raSku) { $raCount } else { @($Config.users | Where-Object { (Get-UserSkuParts $_) -contains $part }).Count }
+    Write-Log INFO "License $part : $free free, up to $want needed"
+    if ($free -lt $want) { Write-Log WARN "License $part may run short ($free free). Users that already hold it are not counted." }
+  }
+  $MissingUsers = @()
+  foreach ($u in $Config.users) {
+    if (-not (Get-MgUser -UserId $u.upn -Property id -ErrorAction SilentlyContinue)) {
+      $blocking.Add("User $($u.upn) not found in Entra ID. Check the sign-in address on the wizard's Users step (load a discovery file from this tenant to match aliases), or remove the row if it's a shared mailbox.")
+      $MissingUsers += $u.upn
+    }
+  }
+  # Resource accounts the build creates: the address must be free, or already be a resource account.
+  $raUpns = @(@($Config.queues | ForEach-Object { $_.raUpn }) + @($Config.queues | Where-Object { $_.alt -and $_.alt.enabled } | ForEach-Object { $_.alt.raUpn }) + @($(if ($Config.aa.enabled) { $Config.aa.raUpn })) | Where-Object { $_ } | Select-Object -Unique)
+  $tenantDomains = @(Get-MgDomain -ErrorAction SilentlyContinue | Where-Object { $_.IsVerified } | ForEach-Object { "$($_.Id)".ToLower() })
+  foreach ($ra in $raUpns) {
+    $dom = ($ra -split '@')[-1].ToLower()
+    if ($tenantDomains.Count -and $tenantDomains -notcontains $dom) { $blocking.Add("Resource account $ra uses $dom, which isn't a verified domain in this tenant. Change it on the wizard's Call queues / Main line step."); continue }
+    if (Get-CsOnlineApplicationInstance -Identity $ra -ErrorAction SilentlyContinue) { continue }
+    if (Get-MgUser -UserId $ra -Property id -ErrorAction SilentlyContinue) { $blocking.Add("Resource account address $ra is already used by a user. Pick another address on the wizard's Call queues / Main line step (e.g. cq-…, aa-…)."); continue }
+    if (Get-MgGroup -Filter "mail eq '$ra'" -Property id -ErrorAction SilentlyContinue | Select-Object -First 1) { $blocking.Add("Resource account address $ra is already used by a group. Pick another address on the wizard's Call queues / Main line step."); continue }
+  }
+  # Shared voicemail must go to Microsoft 365 groups that already exist (not user or shared mailboxes).
+  $vmTargets = @(@($Config.queues | Where-Object { $_.timeoutAction -eq 'Voicemail' } | ForEach-Object { $_.timeoutTarget }) +
+    @($Config.queues | Where-Object { $_.alt -and $_.alt.enabled -and $_.alt.targetType -eq 'Voicemail' } | ForEach-Object { $_.alt.target }) +
+    @($(if ($Config.aa.enabled) { @($(if ($Config.aa.afterAction -eq 'Voicemail') { $Config.aa.afterTarget })) + @(@($Config.aa.options) + @($Config.aa.afterOptions) | Where-Object { $_.targetType -eq 'Voicemail' } | ForEach-Object { $_.target }) })) |
+    Where-Object { $_ } | Select-Object -Unique)
+  foreach ($vm in $vmTargets) {
+    if (-not (Get-MgGroup -Filter "mail eq '$vm'" -Property id -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+      $isUser = [bool](Get-MgUser -UserId $vm -Property id -ErrorAction SilentlyContinue)
+      $blocking.Add("Shared voicemail $vm isn't a Microsoft 365 group$(if ($isUser) { ' (it is a user or shared mailbox)' } else { ' (not found)' }). Create a Microsoft 365 group with that email (admin center > Teams & groups > Active teams & groups > Add a Microsoft 365 group), allow external senders, add the people who should get the messages, then run again.")
+    }
+  }
+  foreach ($q in $Config.queues) {
+    foreach ($a in @($q.agents -split '[,;\s]+' | Where-Object { $_ })) {
+      if (-not (Get-MgUser -UserId $a -Property id -ErrorAction SilentlyContinue)) { $blocking.Add("Queue '$($q.name)' agent $a not found in Entra ID") }
+    }
+  }
+  # People who already have a different Teams number (for example from a 3CX Direct Routing integration).
+  # Removing a number is destructive, so the script stops and tells you the exact command instead of doing it.
+  foreach ($u in $Config.users) {
+    if (-not $u.did) { continue }
+    $cu = Get-CsOnlineUser -Identity $u.upn -ErrorAction SilentlyContinue
+    $cur = if ($cu) { ("$($cu.LineUri)" -replace '^tel:', '') -replace ';ext=.*$', '' } else { '' }
+    if ($cur -and $cur -ne $u.did -and $PilotNumbers -contains $cur) {
+      $blocking.Add("$($u.upn) is still on pilot number $cur. Move people to the ported numbers with .\Switch-ToPortedNumbers.ps1 (not this script).")
+    }
+    elseif ($cur -and $cur -ne $u.did) {
+      $blocking.Add("$($u.upn) already has Teams number $cur (planned $($u.did)). After confirming it's no longer needed: Remove-CsPhoneNumberAssignment -Identity $($u.upn) -RemoveAll; then run again.")
+    }
+    if ($cu -and "$($cu.OnlineVoiceRoutingPolicy)" -and $Config.tenant.pstn -ne 'DirectRouting') {
+      Write-Log WARN "$($u.upn) has Direct Routing voice routing policy '$($cu.OnlineVoiceRoutingPolicy)'. Clear it at cutover: Grant-CsOnlineVoiceRoutingPolicy -Identity $($u.upn) -PolicyName `$null"
+      $Pending.Add("Clear voice routing policy for $($u.upn) at cutover (Grant-CsOnlineVoiceRoutingPolicy -PolicyName `$null)")
+    }
+  }
+
+  # Number checks: in the tenant, right type (user vs service), right PSTN option, not taken by someone else
+  if ($Config.tenant.pstn -ne 'DirectRouting' -and (-not $Only -or @($Only | Where-Object { $_ -in 'Users', 'Queues', 'AutoAttendant' }).Count)) {
+    $targets = [System.Collections.Generic.List[object]]::new()
+    foreach ($u in $Config.users) { if ($u.did) { $targets.Add([pscustomobject]@{ Number = $u.did; Upn = $u.upn; Need = 'UserAssignment' }) } }
+    foreach ($q in $Config.queues) { if ($q.did) { $targets.Add([pscustomobject]@{ Number = $q.did; Upn = $(if ($q.alt -and $q.alt.enabled) { $q.alt.raUpn } else { $q.raUpn }); Need = 'VoiceApplicationAssignment' }) } }
+    if ($Config.aa.enabled -and $Config.aa.did) { $targets.Add([pscustomobject]@{ Number = $Config.aa.did; Upn = $Config.aa.raUpn; Need = 'VoiceApplicationAssignment' }) }
+    foreach ($tg in $targets) {
+      $num = Get-CsPhoneNumberAssignment -TelephoneNumber $tg.Number -ErrorAction SilentlyContinue
+      if (-not $num) { Write-Log WARN "$($tg.Number) is not in the tenant yet (port or order pending); its assignment will be skipped"; continue }
+      $caps = @($num.Capability | ForEach-Object { "$_" })
+      if ($caps.Count -gt 0 -and $caps -notcontains $tg.Need) {
+        $want = if ($tg.Need -eq 'UserAssignment') { 'a User number (for people)' } else { 'a Service number (for auto attendants and call queues)' }
+        $blocking.Add("$($tg.Number) for $($tg.Upn) must be $want. This number allows: $($caps -join ', ').")
+      }
+      if ($num.NumberType -and "$($num.NumberType)" -ne $Config.tenant.pstn) {
+        $blocking.Add("$($tg.Number) is a $($num.NumberType) number, but the wizard is set to $($Config.tenant.pstn).")
+      }
+      if ($num.AssignedPstnTargetId) {
+        $owner = Get-MgUser -UserId $tg.Upn -Property id -ErrorAction SilentlyContinue
+        if (-not $owner -or "$($num.AssignedPstnTargetId)" -ne "$($owner.Id)") {
+          $blocking.Add("$($tg.Number) is already assigned to another account (object ID $($num.AssignedPstnTargetId)). Unassign it first or pick another number.")
+        }
+      }
+    }
+  }
+  # Time zone: new zones (e.g. Alberta Standard Time, Nov 2026) may not be offered by Teams yet.
+  $TimeZoneId = $Config.tenant.timeZone
+  $tzFallback = @{ 'Alberta Standard Time' = 'Canada Central Standard Time'; 'British Columbia Standard Time' = 'US Mountain Standard Time' }
+  if ($Config.aa.enabled -and (-not $Only -or 'AutoAttendant' -in $Only)) {
+    $supported = @(Get-CsAutoAttendantSupportedTimeZone -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id)" })
+    if ($supported.Count -gt 0 -and $supported -notcontains $TimeZoneId) {
+      if ($tzFallback.ContainsKey($TimeZoneId) -and $supported -contains $tzFallback[$TimeZoneId]) {
+        Write-Log WARN "Teams doesn't offer '$TimeZoneId' yet; using '$($tzFallback[$TimeZoneId])', which has the same year-round offset. Switch the auto attendant once Teams lists it."
+        $Pending.Add("Change the auto attendant time zone to '$TimeZoneId' when Teams lists it (Voice > Auto attendants > edit)")
+        $TimeZoneId = $tzFallback[$TimeZoneId]
+      } else { $blocking.Add("Time zone '$TimeZoneId' isn't supported by Teams auto attendants. Pick another on the Tenant step.") }
+    }
+  }
+
+  $addrBlocking = [System.Collections.Generic.List[string]]::new()
+  if (-not $Only -or 'Locations' -in $Only) {
+    $haveAddr = @(Get-CsOnlineLisCivicAddress -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Description)" })
+    foreach ($loc in $Config.locations) {
+      if ($haveAddr -contains $loc.description) { continue }
+      if (-not ("$($loc.latitude)" -and "$($loc.longitude)")) { $addrBlocking.Add("Emergency address '$($loc.description)' has no map coordinates. Microsoft needs latitude and longitude for Canadian addresses: add them on the wizard's Addresses step and download again (or create the address in Teams admin center > Locations > Emergency addresses with the same name).") }
+    }
+  }
+  # Addresses, policies and the dial plan don't depend on people, licenses or numbers, so a run limited
+  # to them (for example -Only Locations before ordering numbers) isn't held up by those problems.
+  if ($Only -and -not @($Only | Where-Object { $_ -notin @('Locations', 'Policies', 'DialPlan', 'Verify') })) {
+    $blocking | ForEach-Object { Write-Log WARN "Pre-flight (not needed for -Only $($Only -join ',')): $_" }
+    $blocking.Clear()
+  }
+  foreach ($x in $addrBlocking) { $blocking.Add($x) }
+  if ($blocking.Count -gt 0) {
+    $blocking | ForEach-Object { Write-Log FAIL "Pre-flight: $_" }
+    if ($Execute) { throw "Pre-flight found $($blocking.Count) blocking problem(s). Fix them and run again." }
+    Write-Log WARN 'Dry run continues so you can see the full plan.'
+    if ($MissingUsers.Count) {
+      Write-Log WARN "Left out of this dry run because they aren't in Entra ID: $($MissingUsers -join ', ')"
+      $Config.users = @($Config.users | Where-Object { $MissingUsers -notcontains $_.upn })
+      $sharedUsers = @($Config.users | Where-Object { $Shared -and -not $_.did })
+    }
+  } else { Write-Log OK 'Pre-flight checks passed' }
+
+  # 4. Snapshot ---------------------------------------------------------
+  Save-Snapshot 'users' @($Config.users | ForEach-Object {
+    Get-CsOnlineUser -Identity $_.upn -ErrorAction SilentlyContinue |
+      Select-Object UserPrincipalName, LineUri, EnterpriseVoiceEnabled, TenantDialPlan, TeamsCallingPolicy, UsageLocation })
+  Save-Snapshot 'callQueues'        @(Get-CsCallQueue -ErrorAction SilentlyContinue)
+  Save-Snapshot 'autoAttendants'    @(Get-CsAutoAttendant -ErrorAction SilentlyContinue)
+  Save-Snapshot 'resourceAccounts'  @(Get-CsOnlineApplicationInstance -ErrorAction SilentlyContinue)
+  Save-Snapshot 'civicAddresses'    @(Get-CsOnlineLisCivicAddress -ErrorAction SilentlyContinue)
+  Save-Snapshot 'dialPlans'         @(Get-CsTenantDialPlan -ErrorAction SilentlyContinue)
+  Save-Snapshot 'callingPolicies'   @(Get-CsTeamsCallingPolicy -ErrorAction SilentlyContinue)
+  Save-Snapshot 'config' $Config
+  Get-ChildItem $SnapDir -Filter *.json | Get-FileHash -Algorithm SHA256 |
+    Select-Object @{ n = 'File'; e = { Split-Path $_.Path -Leaf } }, Hash |
+    Export-Csv (Join-Path $SnapDir 'SHA256SUMS.csv') -NoTypeInformation
+  Write-Log OK "Snapshot saved to $SnapDir (hashes in SHA256SUMS.csv)"
+
+  # 5. Confirmation -----------------------------------------------------
+  if ($Execute) {
+    Write-Host ''
+    Write-Host "About to change Teams Phone settings for $($Config.tenant.orgName). Run ID $RunId." -ForegroundColor Yellow
+    Write-Host "Rollback afterwards: .\Rollback-TeamsPhone.ps1 -RunId $RunId" -ForegroundColor Yellow
+    $answer = Read-Host 'Type EXACTLY: I CONFIRM CHANGE'
+    if ($answer -cne 'I CONFIRM CHANGE') { throw 'Confirmation phrase not entered. Nothing was changed.' }
+  }
+
+  # 6. Licenses ---------------------------------------------------------
+  foreach ($u in $Config.users) {
+    Invoke-Step Licenses "Usage location $($Config.tenant.usageLocation) for $($u.upn)" -Test {
+      (Get-MgUser -UserId $u.upn -Property usageLocation -ErrorAction SilentlyContinue).UsageLocation -eq $Config.tenant.usageLocation
+    } -Action { Update-MgUser -UserId $u.upn -UsageLocation $Config.tenant.usageLocation }
+    foreach ($part in (Get-UserSkuParts $u)) {
+      Invoke-Step Licenses "License $part for $($u.upn)" -Test {
+        @((Get-MgUserLicenseDetail -UserId $u.upn -ErrorAction SilentlyContinue).SkuId) -contains (Get-SkuId $part)
+      } -Action {
+        Set-MgUserLicense -UserId $u.upn -AddLicenses @(@{ SkuId = (Get-SkuId $part) }) -RemoveLicenses @() | Out-Null
+        $Manifest.Add([pscustomobject]@{ type='license'; upn=$u.upn; sku=$part })
+      }
+    }
+  }
+
+  # 7. Emergency addresses ---------------------------------------------
+  $LocationIds = @{}
+  foreach ($loc in $Config.locations) {
+    Invoke-Step Locations "Emergency address '$($loc.description)'" -Critical -Test {
+      [bool](Get-CsOnlineLisCivicAddress -ErrorAction SilentlyContinue | Where-Object { $_.Description -eq $loc.description })
+    } -Action {
+      $addr = @{
+        HouseNumber = $loc.houseNumber; StreetName = $loc.street; City = $loc.city
+        StateOrProvince = $loc.province; PostalCode = $loc.postal; CountryOrRegion = $loc.country
+        CompanyName = $loc.company; Description = $loc.description
+      }
+      # Microsoft needs map coordinates for Canadian addresses (from the wizard's Addresses step).
+      if ("$($loc.latitude)" -and "$($loc.longitude)") { $addr.Latitude = "$($loc.latitude)"; $addr.Longitude = "$($loc.longitude)" }
+      $created = New-CsOnlineLisCivicAddress @addr -ErrorAction Stop
+      if (-not $created -or -not "$($created.CivicAddressId)") { throw "Teams didn't return the new address. Check Teams admin center > Locations > Emergency addresses." }
+      $Manifest.Add([pscustomobject]@{ type='civicAddress'; description=$loc.description; id="$($created.CivicAddressId)" })
+    }
+    $found = Get-CsOnlineLisCivicAddress -ErrorAction SilentlyContinue | Where-Object { $_.Description -eq $loc.description } | Select-Object -First 1
+    if ($found) { $LocationIds[$loc.description] = $found.DefaultLocationId }
+  }
+
+  # 8. Calling policy ---------------------------------------------------
+  $cp = $Config.tenant.callingPolicy
+  Invoke-Step Policies "Calling policy '$($cp.name)'" -Test {
+    [bool](Get-CsTeamsCallingPolicy -Identity $cp.name -ErrorAction SilentlyContinue)
+  } -Action {
+    $pol = @{
+      Identity                   = $cp.name
+      AllowVoicemail             = $(if ($cp.voicemail) { 'UserOverride' } else { 'AlwaysDisabled' })
+      AllowCallForwardingToPhone = [bool]$cp.forwardToPhone
+      AllowSIPDevicesCalling     = [bool]$cp.sipDevices
+      BusyOnBusyEnabledType      = $(if ($cp.busyOnBusy) { 'Enabled' } else { 'Disabled' })
+    }
+    New-CsTeamsCallingPolicy @pol | Out-Null
+    $Manifest.Add([pscustomobject]@{ type='callingPolicy'; name=$cp.name })
+  }
+
+  # 8b. Call park policy (only when the old system used call park) ------
+  $parkName = 'Org-CallPark'
+  if ($Config.tenant.callPark) {
+    Invoke-Step Policies "Call park policy '$parkName'" -Test {
+      [bool](Get-CsTeamsCallParkPolicy -Identity $parkName -ErrorAction SilentlyContinue)
+    } -Action {
+      New-CsTeamsCallParkPolicy -Identity $parkName -AllowCallPark $true | Out-Null
+      $Manifest.Add([pscustomobject]@{ type='callParkPolicy'; name=$parkName })
+    }
+  }
+
+  # 9. Extension dial plan ---------------------------------------------
+  $dp = $Config.tenant.dialPlanName
+  $extUsers = @($Config.users | Where-Object { $_.ext -and $_.did })
+  # Optional "dial 9 for an outside line" habit carried over from the old PBX. 911 is never rewritten.
+  $dial9 = @()
+  if ($Config.tenant.dial9) {
+    $dial9 = @(
+      [pscustomobject]@{ Name = 'Dial9-LongDistance'; Pattern = '^9(1\d{10})$'; Translation = '+$1' },
+      [pscustomobject]@{ Name = 'Dial9-Local';        Pattern = '^9(\d{10})$';  Translation = '+1$1' }
+    )
+  }
+  $useDialPlan = ($extUsers.Count + $dial9.Count) -gt 0
+  if ($useDialPlan) {
+    $wanted = @($extUsers | ForEach-Object { "^$($_.ext)$" }) + @($dial9 | ForEach-Object { $_.Pattern })
+    Invoke-Step DialPlan "Dial plan '$dp' ($($extUsers.Count) extension rules$(if ($dial9.Count) { ', dial 9 for outside' }))" -Test {
+      $have = Get-CsTenantDialPlan -Identity $dp -ErrorAction SilentlyContinue
+      $have -and -not (Compare-Object @($have.NormalizationRules.Pattern) $wanted)
+    } -Action {
+      $rules = @(foreach ($e in $extUsers) {
+        New-CsVoiceNormalizationRule -Parent Global -Name "Ext-$($e.ext)" -Pattern "^$($e.ext)$" -Translation $e.did -InMemory
+      }) + @(foreach ($r in $dial9) {
+        New-CsVoiceNormalizationRule -Parent Global -Name $r.Name -Pattern $r.Pattern -Translation $r.Translation -InMemory
+      })
+      if (Get-CsTenantDialPlan -Identity $dp -ErrorAction SilentlyContinue) {
+        Set-CsTenantDialPlan -Identity $dp -NormalizationRules $rules
+      } else {
+        New-CsTenantDialPlan -Identity $dp -NormalizationRules $rules | Out-Null
+        $Manifest.Add([pscustomobject]@{ type='dialPlan'; name=$dp })
+      }
+    }
+  }
+
+  # 10. Users: numbers and policies ------------------------------------
+  foreach ($u in $Config.users) {
+    if ($u.did) {
+      if ($Only -and 'Users' -notin $Only) { }
+      elseif ($Execute -and -not (Test-NumberInTenant $u.did)) {
+        Write-Log WARN "$($u.did) is not in the tenant yet; skipped for $($u.upn)"
+        $Pending.Add("Assign $($u.did) to $($u.upn) after it arrives (re-run with -Only Users)")
+      } else {
+        $locId = $LocationIds[$u.location]
+        Invoke-Step Users "Assign $($u.did) to $($u.upn)" -Test {
+          (("$((Get-CsOnlineUser -Identity $u.upn -ErrorAction SilentlyContinue).LineUri)") -replace '^tel:', '') -eq $u.did
+        } -Action {
+          $assign = @{ Identity = $u.upn; PhoneNumber = $u.did; PhoneNumberType = $Config.tenant.pstn }
+          if ($locId -and $Config.tenant.pstn -ne 'DirectRouting') { $assign.LocationId = $locId }
+          Invoke-WithRetry -What "number assignment for $($u.upn)" -Script { Set-CsPhoneNumberAssignment @assign }
+          $Manifest.Add([pscustomobject]@{ type='number'; upn=$u.upn; number=$u.did; numberType=$Config.tenant.pstn })
+        }
+      }
+    } else {
+      if ($Shared) {
+        Invoke-Step Users "Voice-enable $($u.upn) for Shared Calling (no own number)" -Test {
+          [bool](Get-CsOnlineUser -Identity $u.upn -ErrorAction SilentlyContinue).EnterpriseVoiceEnabled
+        } -Action {
+          Invoke-WithRetry -What "voice enablement for $($u.upn)" -Script { Set-CsPhoneNumberAssignment -Identity $u.upn -EnterpriseVoiceEnabled $true }
+          $Manifest.Add([pscustomobject]@{ type='voiceEnable'; upn=$u.upn })
+        }
+      } else { $Pending.Add("$($u.upn) has no phone number in the wizard") }
+    }
+    Invoke-Step Users "Calling policy '$($cp.name)' for $($u.upn)" -Test {
+      "$((Get-CsOnlineUser -Identity $u.upn -ErrorAction SilentlyContinue).TeamsCallingPolicy)" -eq $cp.name
+    } -Action {
+      Grant-CsTeamsCallingPolicy -Identity $u.upn -PolicyName $cp.name
+      $Manifest.Add([pscustomobject]@{ type='grantCallingPolicy'; upn=$u.upn })
+    }
+    if ($useDialPlan) {
+      Invoke-Step Users "Dial plan '$dp' for $($u.upn)" -Test {
+        "$((Get-CsOnlineUser -Identity $u.upn -ErrorAction SilentlyContinue).TenantDialPlan)" -eq $dp
+      } -Action {
+        Grant-CsTenantDialPlan -Identity $u.upn -PolicyName $dp
+        $Manifest.Add([pscustomobject]@{ type='grantDialPlan'; upn=$u.upn })
+      }
+    }
+  }
+
+  # 10b. Call park grants and forwarding to mobile -----------------------
+  foreach ($u in $Config.users) {
+    if ($Config.tenant.callPark) {
+      Invoke-Step Users "Call park policy for $($u.upn)" -Test {
+        "$((Get-CsOnlineUser -Identity $u.upn -ErrorAction SilentlyContinue).TeamsCallParkPolicy)" -eq $parkName
+      } -Action {
+        Grant-CsTeamsCallParkPolicy -Identity $u.upn -PolicyName $parkName
+        $Manifest.Add([pscustomobject]@{ type='grantCallPark'; upn=$u.upn })
+      }
+    }
+    $fwd = "$($u.fwd)"; $mobile = "$($u.mobile)"
+    if ($fwd -in @('unanswered', 'simring') -and $mobile) {
+      if (-not $u.did) { Write-Log WARN "$($u.upn): forwarding to $mobile skipped until the user has a phone number"; $Pending.Add("Set forwarding to $mobile for $($u.upn) after their number is assigned (re-run with -Only Users)"); continue }
+      Invoke-Step Users "$(if ($fwd -eq 'simring') { 'Ring mobile at the same time' } else { 'Forward unanswered calls to mobile' }) for $($u.upn) ($mobile)" -Test {
+        $s = Get-CsUserCallingSettings -Identity $u.upn -ErrorAction SilentlyContinue
+        if (-not $s) { return $false }
+        if ($fwd -eq 'simring') { $s.IsForwardingEnabled -and "$($s.ForwardingType)" -eq 'Simultaneous' -and (("$($s.ForwardingTarget)" -replace '^tel:', '') -eq $mobile) }
+        else { $s.IsUnansweredEnabled -and (("$($s.UnansweredTarget)" -replace '^tel:', '') -eq $mobile) }
+      } -Action {
+        if ($fwd -eq 'simring') {
+          Set-CsUserCallingSettings -Identity $u.upn -IsForwardingEnabled $true -ForwardingType Simultaneous -ForwardingTargetType SingleTarget -ForwardingTarget $mobile | Out-Null
+        } else {
+          Set-CsUserCallingSettings -Identity $u.upn -IsUnansweredEnabled $true -UnansweredTargetType SingleTarget -UnansweredTarget $mobile -UnansweredDelay '00:00:20' | Out-Null
+        }
+        $Manifest.Add([pscustomobject]@{ type='callingSettings'; upn=$u.upn; fwd=$fwd })
+      }
+    }
+  }
+
+  # 10b. Resource accounts: create them all first, then wait once for them to sync ----------
+  $allRas = @(
+    @($Config.queues | ForEach-Object { [pscustomobject]@{ Upn = $_.raUpn; Name = (Get-ShownName $_ $_.name); Kind = 'CQ'; Section = 'Queues' } }) +
+    @($Config.queues | Where-Object { $_.alt -and $_.alt.enabled } | ForEach-Object { [pscustomobject]@{ Upn = $_.alt.raUpn; Name = (Get-ShownName $_ "$($_.name) router"); Kind = 'AA'; Section = 'Queues' } }) +
+    @($(if ($Config.aa.enabled) { [pscustomobject]@{ Upn = $Config.aa.raUpn; Name = (Get-ShownName $Config.aa $Config.aa.name); Kind = 'AA'; Section = 'AutoAttendant' } })) |
+    Where-Object { $_.Upn -and (-not $Only -or $_.Section -in $Only) })
+  foreach ($r in $allRas) {
+    $appIdR = if ($r.Kind -eq 'AA') { $AppIdAA } else { $AppIdCQ }
+    Invoke-Step $r.Section "Resource account $($r.Upn)" -Critical -Test {
+      [bool](Get-CsOnlineApplicationInstance -Identity $r.Upn -ErrorAction SilentlyContinue)
+    } -Action {
+      New-CsOnlineApplicationInstance -UserPrincipalName $r.Upn -ApplicationId $appIdR -DisplayName $r.Name | Out-Null
+      $Manifest.Add([pscustomobject]@{ type='resourceAccount'; upn=$r.Upn })
+    }
+  }
+  Wait-ResourceAccounts -Upns @($allRas.Upn)
+
+  # 11. Call queues -----------------------------------------------------
+  foreach ($q in $Config.queues) {
+    # With schedule-based routing the number belongs to the router, not the queue.
+    $qNumber = if ($q.alt -and $q.alt.enabled) { '' } else { $q.did }
+    Set-ResourceAccount -Upn $q.raUpn -DisplayName (Get-ShownName $q $q.name) -ShownName "$($q.displayName)".Trim() -Kind 'CQ' -Number $qNumber -Section 'Queues' -ExtraSku $(if ($q.callbackAs -and $Config.tenant.pstn -eq 'CallingPlan') { "$($Config.tenant.raPaygSku)" } else { '' })
+    Invoke-Step Queues "Call queue '$($q.name)'" -Test { [bool](Get-QueueByName $q.name) } -Action {
+      $agentIds = @($q.agents -split '[,;\s]+' | Where-Object { $_ } | ForEach-Object { Get-UserObjectId $_ })
+      $cq = @{
+        Name                  = $q.name
+        LanguageId            = $Config.tenant.language
+        RoutingMethod         = $q.routing
+        Users                 = $agentIds
+        AllowOptOut           = $true
+        ConferenceMode        = $true
+        PresenceBasedRouting  = [bool]$q.presence
+        UseDefaultMusicOnHold = $true
+        TimeoutThreshold      = [int]([math]::Max(15, [math]::Round([int]$q.timeout / 15) * 15))   # Teams only accepts multiples of 15
+      }
+      switch ($q.timeoutAction) {
+        'Voicemail' {
+          $cq.TimeoutAction = 'SharedVoicemail'
+          $cq.TimeoutActionTarget = Get-GroupObjectId $q.timeoutTarget
+          $cq.TimeoutSharedVoicemailTextToSpeechPrompt = "Sorry, no one is available. Please leave a message for $($q.name)."
+          $cq.EnableTimeoutSharedVoicemailTranscription = $true
+        }
+        'User'     { $cq.TimeoutAction = 'Forward'; $cq.TimeoutActionTarget = Get-UserObjectId $q.timeoutTarget }
+        'External' { $cq.TimeoutAction = 'Forward'; $cq.TimeoutActionTarget = "tel:$($q.timeoutTarget)" }
+        default    { $cq.TimeoutAction = 'Disconnect' }
+      }
+      $created = New-CsCallQueue @cq
+      $Manifest.Add([pscustomobject]@{ type='callQueue'; name=$q.name; id="$($created.Identity)" })
+    }
+    Invoke-Step Queues "Link $($q.raUpn) to queue '$($q.name)'" -Test {
+      $ra = Get-CsOnlineApplicationInstance -Identity $q.raUpn -ErrorAction SilentlyContinue
+      $ra -and [bool](Get-CsOnlineApplicationInstanceAssociation -Identity $ra.ObjectId -ErrorAction SilentlyContinue)
+    } -Action {
+      $ra = Get-CsOnlineApplicationInstance -Identity $q.raUpn -ErrorAction SilentlyContinue
+      if (-not $ra) { throw "Resource account $($q.raUpn) isn't ready yet. Run the script again in a few minutes." }
+      $cqObj = Get-QueueByName $q.name
+      Invoke-WithRetry -What "queue link for $($q.raUpn)" -Script {
+        New-CsOnlineApplicationInstanceAssociation -Identities @($ra.ObjectId) -ConfigurationId $cqObj.Identity -ConfigurationType CallQueue | Out-Null
+      }
+      $Manifest.Add([pscustomobject]@{ type='association'; raObjectId="$($ra.ObjectId)" })
+    }
+  }
+
+  # 11b. Schedule-based routers (e.g. weekends go to a different queue) ----
+  # Teams queues have no schedule, so a small auto attendant in front of the queue switches by time.
+  foreach ($q in @($Config.queues | Where-Object { $_.alt -and $_.alt.enabled })) {
+    $routerName = "$($q.name) router"
+    Set-ResourceAccount -Upn $q.alt.raUpn -DisplayName (Get-ShownName $q $routerName) -ShownName "$($q.displayName)".Trim() -Kind 'AA' -Number $q.did -Section 'Queues'
+    Invoke-Step Queues "Router '$routerName' ($($q.alt.when) schedule → $($q.alt.targetType) $($q.alt.target))" -Test { [bool](Get-AAByName $routerName) } -Action {
+      $toQueue = New-CallTarget 'QueueDirect' $q.name
+      $toAlt   = New-CallTarget $q.alt.targetType $q.alt.target
+      $flowFor = { param($n, $target) New-CsAutoAttendantCallFlow -Name $n -Menu (New-CsAutoAttendantMenu -Name $n -MenuOptions @(New-CsAutoAttendantMenuOption -Action TransferCallToTarget -DtmfResponse Automatic -CallTarget $target)) }
+      # The schedule's window is "business hours"; outside it is "after hours".
+      if ($q.alt.when -eq 'outside') { $inFlow = & $flowFor 'Normal routing' $toQueue; $outFlow = & $flowFor 'Alternate routing' $toAlt }
+      else { $inFlow = & $flowFor 'Alternate routing' $toAlt; $outFlow = & $flowFor 'Normal routing' $toQueue }
+      $sched = @{ Name = "$routerName schedule"; WeeklyRecurrentSchedule = $true; Complement = $true }
+      foreach ($d in 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday') {
+        $dayRanges = @($q.alt.perDay.$d | Where-Object { $_.start -and $_.end } | ForEach-Object { New-CsOnlineTimeRange -Start $_.start -End $_.end })
+        if ($dayRanges.Count -gt 0) { $sched["$($d)Hours"] = $dayRanges }
+      }
+      $schedule = New-CsOnlineSchedule @sched
+      $assoc = New-CsAutoAttendantCallHandlingAssociation -Type AfterHours -ScheduleId $schedule.Id -CallFlowId $outFlow.Id
+      $created = New-CsAutoAttendant -Name $routerName -LanguageId $Config.tenant.language -TimeZoneId $TimeZoneId -DefaultCallFlow $inFlow -CallFlows @($outFlow) -CallHandlingAssociations @($assoc)
+      $Manifest.Add([pscustomobject]@{ type='autoAttendant'; name=$routerName; id="$($created.Identity)" })
+    }
+    Invoke-Step Queues "Link $($q.alt.raUpn) to '$routerName'" -Test {
+      $ra = Get-CsOnlineApplicationInstance -Identity $q.alt.raUpn -ErrorAction SilentlyContinue
+      $ra -and [bool](Get-CsOnlineApplicationInstanceAssociation -Identity $ra.ObjectId -ErrorAction SilentlyContinue)
+    } -Action {
+      $ra = Get-CsOnlineApplicationInstance -Identity $q.alt.raUpn -ErrorAction SilentlyContinue
+      if (-not $ra) { throw "Resource account $($q.alt.raUpn) isn't ready yet. Run the script again in a few minutes." }
+      $rObj = Get-AAByName $routerName
+      Invoke-WithRetry -What "router link for $($q.alt.raUpn)" -Script {
+        New-CsOnlineApplicationInstanceAssociation -Identities @($ra.ObjectId) -ConfigurationId $rObj.Identity -ConfigurationType AutoAttendant | Out-Null
+      }
+      $Manifest.Add([pscustomobject]@{ type='association'; raObjectId="$($ra.ObjectId)" })
+    }
+  }
+
+  # 12. Auto attendant --------------------------------------------------
+  $aa = $Config.aa
+  if ($aa.enabled) {
+    $aaLoc = if ($Shared -and @($Config.locations).Count) { "$($LocationIds[@($Config.locations)[0].description])" } else { '' }
+    Set-ResourceAccount -Upn $aa.raUpn -DisplayName (Get-ShownName $aa $aa.name) -ShownName "$($aa.displayName)".Trim() -Kind 'AA' -Number $aa.did -Section 'AutoAttendant' -ExtraSku $(if ($Shared) { "$($Config.tenant.raPaygSku)" } else { '' }) -LocationId $aaLoc
+    Invoke-Step AutoAttendant "Auto attendant '$($aa.name)'" -Test { [bool](Get-AAByName $aa.name) } -Action {
+      # Business hours
+      $options = foreach ($o in $aa.options) {
+        New-CsAutoAttendantMenuOption -Action TransferCallToTarget -DtmfResponse ('Tone' + $o.key) -CallTarget (New-CallTarget $o.targetType $o.target)
+      }
+      $menuArgs = @{ Name = 'Business hours menu'; MenuOptions = @($options); Prompts = @(New-CsAutoAttendantPrompt -TextToSpeechPrompt $aa.menuPrompt) }
+      if ($aa.dialByName) { $menuArgs.EnableDialByName = $true; $menuArgs.DirectorySearchMethod = 'ByName' }
+      $menu = New-CsAutoAttendantMenu @menuArgs
+      $defaultFlow = New-CsAutoAttendantCallFlow -Name 'Business hours' -Greetings @(New-CsAutoAttendantPrompt -TextToSpeechPrompt $aa.greeting) -Menu $menu
+
+      # After hours: one action, or a full menu (schedule is the complement of business hours)
+      function New-AfterMenu([string]$MenuName) {
+        if ($aa.afterMode -eq 'menu' -and @($aa.afterOptions).Count -gt 0) {
+          $opts = foreach ($o in $aa.afterOptions) {
+            New-CsAutoAttendantMenuOption -Action TransferCallToTarget -DtmfResponse ('Tone' + $o.key) -CallTarget (New-CallTarget $o.targetType $o.target)
+          }
+          return New-CsAutoAttendantMenu -Name $MenuName -MenuOptions @($opts) -Prompts @(New-CsAutoAttendantPrompt -TextToSpeechPrompt $aa.afterMenuPrompt)
+        }
+        return New-CsAutoAttendantMenu -Name $MenuName -MenuOptions @(New-RoutingOption $aa.afterAction $aa.afterTarget)
+      }
+      $afterFlow = New-CsAutoAttendantCallFlow -Name 'After hours' -Greetings @(New-CsAutoAttendantPrompt -TextToSpeechPrompt $aa.afterGreeting) -Menu (New-AfterMenu 'After hours menu')
+      $sched = @{ Name = "$($aa.name) business hours"; WeeklyRecurrentSchedule = $true; Complement = $true }
+      foreach ($d in 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday') {
+        if ($aa.hours.custom) {
+          $dayRanges = @($aa.hours.perDay.$d | Where-Object { $_.start -and $_.end } | ForEach-Object { New-CsOnlineTimeRange -Start $_.start -End $_.end })
+          if ($dayRanges.Count -gt 0) { $sched["$($d)Hours"] = $dayRanges }
+        } elseif ($aa.hours.days.$d) {
+          $sched["$($d)Hours"] = @(New-CsOnlineTimeRange -Start $aa.hours.start -End $aa.hours.end)
+        }
+      }
+      $afterSchedule = New-CsOnlineSchedule @sched
+      $flows = @($afterFlow)
+      $assoc = @(New-CsAutoAttendantCallHandlingAssociation -Type AfterHours -ScheduleId $afterSchedule.Id -CallFlowId $afterFlow.Id)
+
+      # Holidays
+      if (@($aa.holidays).Count -gt 0) {
+        $ranges = foreach ($h in $aa.holidays) {
+          $day = [datetime]::ParseExact($h.date, 'yyyy-MM-dd', $Inv)
+          New-CsOnlineDateTimeRange -Start $day.ToString('d/M/yyyy H:mm', $Inv) -End $day.AddDays(1).ToString('d/M/yyyy H:mm', $Inv)
+        }
+        $holSchedule = New-CsOnlineSchedule -Name "$($aa.name) holidays" -FixedSchedule -DateTimeRanges @($ranges)
+        $holMenu = New-AfterMenu 'Holiday menu'
+        $holFlow = New-CsAutoAttendantCallFlow -Name 'Holiday' -Greetings @(New-CsAutoAttendantPrompt -TextToSpeechPrompt $aa.holidayGreeting) -Menu $holMenu
+        $flows += $holFlow
+        $assoc += New-CsAutoAttendantCallHandlingAssociation -Type Holiday -ScheduleId $holSchedule.Id -CallFlowId $holFlow.Id
+      }
+
+      $created = New-CsAutoAttendant -Name $aa.name -LanguageId $Config.tenant.language -TimeZoneId $TimeZoneId -DefaultCallFlow $defaultFlow -CallFlows $flows -CallHandlingAssociations $assoc
+      $Manifest.Add([pscustomobject]@{ type='autoAttendant'; name=$aa.name; id="$($created.Identity)" })
+    }
+    Invoke-Step AutoAttendant "Link $($aa.raUpn) to '$($aa.name)'" -Test {
+      $ra = Get-CsOnlineApplicationInstance -Identity $aa.raUpn -ErrorAction SilentlyContinue
+      $ra -and [bool](Get-CsOnlineApplicationInstanceAssociation -Identity $ra.ObjectId -ErrorAction SilentlyContinue)
+    } -Action {
+      $ra = Get-CsOnlineApplicationInstance -Identity $aa.raUpn -ErrorAction SilentlyContinue
+      if (-not $ra) { throw "Resource account $($aa.raUpn) isn't ready yet. Run the script again in a few minutes." }
+      $aaObj = Get-AAByName $aa.name
+      Invoke-WithRetry -What "auto attendant link for $($aa.raUpn)" -Script {
+        New-CsOnlineApplicationInstanceAssociation -Identities @($ra.ObjectId) -ConfigurationId $aaObj.Identity -ConfigurationType AutoAttendant | Out-Null
+      }
+      $Manifest.Add([pscustomobject]@{ type='association'; raObjectId="$($ra.ObjectId)" })
+    }
+  }
+
+  # 12b. Caller ID: show the main number for people who used it on the old system
+  $cidName = 'Org-MainNumber'
+  $cidUsers = @($Config.users | Where-Object { $_.callerId -eq 'main' -and $_.did })
+  if ($Config.tenant.callerIdMain -and $aa.enabled -and $cidUsers.Count -gt 0 -and (-not $Only -or @($Only | Where-Object { $_ -in 'Policies', 'Users' }).Count)) {
+    $raForCid = Get-CsOnlineApplicationInstance -Identity $aa.raUpn -ErrorAction SilentlyContinue
+    if ($Execute -and (-not $raForCid -or -not $raForCid.PhoneNumber)) {
+      Write-Log WARN "Caller ID policy skipped: $($aa.raUpn) has no number yet"
+      $Pending.Add("Create the main-number caller ID policy after $($aa.did) is assigned to $($aa.raUpn) (re-run with -Only Policies,Users)")
+    } else {
+      Invoke-Step Policies "Caller ID policy '$cidName' (show main number $($aa.did))" -Test {
+        [bool](Get-CsCallingLineIdentity -Identity $cidName -ErrorAction SilentlyContinue)
+      } -Action {
+        New-CsCallingLineIdentity -Identity $cidName -CallingIDSubstitute Resource -ResourceAccount $raForCid.ObjectId -EnableUserOverride $false -Description 'Show the main number on outbound calls' | Out-Null
+        $Manifest.Add([pscustomobject]@{ type='callerIdPolicy'; name=$cidName })
+      }
+      foreach ($u in $cidUsers) {
+        Invoke-Step Users "Caller ID '$cidName' for $($u.upn)" -Test {
+          "$((Get-CsOnlineUser -Identity $u.upn -ErrorAction SilentlyContinue).CallingLineIdentity)" -eq $cidName
+        } -Action {
+          Grant-CsCallingLineIdentity -Identity $u.upn -PolicyName $cidName
+          $Manifest.Add([pscustomobject]@{ type='grantCallerId'; upn=$u.upn })
+        }
+      }
+    }
+  }
+
+  # 12c. Shared Calling: people without their own number share the main line's number
+  $scName = 'Org-SharedCalling'
+  if ($Shared -and $aa.enabled -and $sharedUsers.Count -gt 0 -and (-not $Only -or @($Only | Where-Object { $_ -in 'Policies', 'Users' }).Count)) {
+    $raSc = Get-CsOnlineApplicationInstance -Identity $aa.raUpn -ErrorAction SilentlyContinue
+    if ($Execute -and (-not $raSc -or -not $raSc.PhoneNumber)) {
+      Write-Log WARN "Shared Calling skipped: $($aa.raUpn) has no number yet"
+      $Pending.Add("Set up Shared Calling after $($aa.did) is assigned to $($aa.raUpn) (re-run with -Only Policies,Users)")
+    } else {
+      Invoke-Step Policies "Shared Calling policy '$scName' (people share $($aa.did))" -Test {
+        [bool](Get-CsTeamsSharedCallingRoutingPolicy -Identity $scName -ErrorAction SilentlyContinue)
+      } -Action {
+        $raUser = Get-CsOnlineUser -Identity $aa.raUpn
+        New-CsTeamsSharedCallingRoutingPolicy -Identity $scName -ResourceAccount $raUser.Identity -Description 'Shared main number for people without their own' | Out-Null
+        $Manifest.Add([pscustomobject]@{ type='sharedCallingPolicy'; name=$scName })
+      }
+      foreach ($u in $sharedUsers) {
+        Invoke-Step Users "Shared Calling for $($u.upn)" -Test {
+          "$((Get-CsOnlineUser -Identity $u.upn -ErrorAction SilentlyContinue).TeamsSharedCallingRoutingPolicy)" -eq $scName
+        } -Action {
+          Grant-CsTeamsSharedCallingRoutingPolicy -Identity $u.upn -PolicyName $scName
+          $Manifest.Add([pscustomobject]@{ type='grantSharedCalling'; upn=$u.upn })
+        }
+      }
+    }
+  }
+
+  # 13. Verify ----------------------------------------------------------
+  if ($Execute -and (-not $Only -or 'Verify' -in $Only)) {
+    Write-Log INFO 'Post-change verification'
+    foreach ($u in $Config.users | Where-Object { $_.did }) {
+      $line = ("$((Get-CsOnlineUser -Identity $u.upn -ErrorAction SilentlyContinue).LineUri)") -replace '^tel:', ''
+      if ($line -eq $u.did) { Write-Log OK "VERIFY $($u.upn) = $line" } else { Write-Log WARN "VERIFY $($u.upn) has '$line', expected $($u.did)" }
+    }
+    foreach ($ra in $(@($Config.queues.raUpn) + @($Config.queues | Where-Object { $_.alt -and $_.alt.enabled } | ForEach-Object { $_.alt.raUpn }) + @($(if ($aa.enabled) { $aa.raUpn })) | Where-Object { $_ })) {
+      $obj = Get-CsOnlineApplicationInstance -Identity $ra -ErrorAction SilentlyContinue
+      if ($obj) { Write-Log OK "VERIFY $ra number '$($obj.PhoneNumber)'" } else { Write-Log WARN "VERIFY $ra not found" }
+    }
+  }
+}
+catch {
+  Write-Log FAIL $_.Exception.Message
+  $exitCode = 1
+}
+finally {
+  ConvertTo-Json -InputObject @($Manifest) -Depth 6 | Set-Content (Join-Path $SnapDir 'manifest.json') -Encoding utf8
+  $Results  | Export-Csv (Join-Path $SnapDir 'results.csv') -NoTypeInformation
+
+  Write-Host ''
+  Write-Host "==== Summary for run $RunId ====" -ForegroundColor White
+  $after = @($(if (@($Config.users | Where-Object { $_.supervisor }).Count) { 'Supervisors' }) + $(if (@($Config.queues | Where-Object { $_.history -and (("$($_.history.missed)" -notin @('', 'None')) -or ("$($_.history.answered)" -notin @('', 'None'))) }).Count) { 'CallHistory' }) + $(if (@($Config.queues | Where-Object { $_.callbackAs }).Count) { 'CallbackNumbers' }) + $(if ($Config.e911Alerts -and $Config.e911Alerts.enabled) { 'EmergencyAlerts' }) | Where-Object { $_ })
+  if ($after.Count) { Write-Host "Next: .\Update-TeamsPhone.ps1 -Area $($after -join ',')   (dry run, then add -Execute) sets up $($after -join ', ')." -ForegroundColor Cyan }
+  $Results | Group-Object Status | Sort-Object Name | ForEach-Object { Write-Host ('{0,-8} {1}' -f $_.Name, $_.Count) }
+  $Results | Where-Object { $_.Status -eq 'Failed' } | ForEach-Object { Write-Host "FAILED  $($_.Step): $($_.Error)" -ForegroundColor Red }
+
+  if ($Pending.Count -gt 0) {
+    Write-Host ''
+    Write-Host '==== Not done yet (this run) ====' -ForegroundColor Yellow
+    $Pending | Select-Object -Unique | ForEach-Object { Write-Host " - $_" }
+  }
+  Write-Host ''
+  Write-Host '==== Manual steps (outside this script) ====' -ForegroundColor Yellow
+  $Config.manualSteps | ForEach-Object { Write-Host " [ ] $_" }
+  Write-Host ''
+  Write-Host "Log:       $(Join-Path $LogDir "$RunId.log")"
+  Write-Host "Snapshot:  $SnapDir"
+  if ($Execute) { Write-Host "Rollback:  .\Rollback-TeamsPhone.ps1 -RunId $RunId   (dry run first, then add -Execute)" }
+  Stop-Transcript | Out-Null
+}
+exit $exitCode

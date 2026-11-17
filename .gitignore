@@ -1,0 +1,10 @@
+tests/work/
+node_modules/
+*.log
+logs/
+snapshots/
+kit-info.json
+discovery-*.json
+live-setup-*.json
+3cx-export-*.json
+pilot-numbers.json

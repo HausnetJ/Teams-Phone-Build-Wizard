@@ -1,0 +1,4 @@
+. ./mocksupd.ps1; Set-Location runm; Remove-Item -Recurse -Force snapshots, logs -ErrorAction SilentlyContinue; function global:Read-Host { 'I CONFIRM CHANGE' }
+& ./Update-TeamsPhone.ps1 -SkipConnect -Area Names *> ../un1.txt; Get-Content ../un1.txt | % { $_ -replace '\x1b\[[0-9;]*m','' -replace '^\[\d\d:\d\d:\d\d\] \[[^\]]+\] ','' } | Select-String 'Name' | % { "  $_" }
+& ./Update-TeamsPhone.ps1 -SkipConnect -Area Names -Execute *> ../un2.txt; "exit=$LASTEXITCODE aa='$($RAs['aa-main@example.ca'].DisplayName)' sales='$($RAs['cq-sales@example.ca'].DisplayName)' support='$($RAs['cq-support@example.ca'].DisplayName)'"
+$run=(Get-ChildItem snapshots | Sort-Object Name)[-1].Name; & ./Update-TeamsPhone.ps1 -SkipConnect -Undo $run -Execute *> ../un3.txt; "undo exit=$LASTEXITCODE aa='$($RAs['aa-main@example.ca'].DisplayName)' sales='$($RAs['cq-sales@example.ca'].DisplayName)'"

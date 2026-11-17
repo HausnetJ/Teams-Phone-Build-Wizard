@@ -1,0 +1,11 @@
+. ./mocksupd.ps1
+Set-Location runl; Remove-Item -Recurse -Force snapshots, logs, kit-info.json, live-setup-*.json -ErrorAction SilentlyContinue
+$clean = { param($f) Get-Content $f | % { $_ -replace '\x1b\[[0-9;]*m','' -replace '^\[\d\d:\d\d:\d\d\] \[[^\]]+\] ','' } }
+function global:Read-Host { 'I CONFIRM CHANGE' }
+"== STAMP 1. current update dry run"; & ./Update-TeamsPhone.ps1 -SkipConnect *> ../l1.txt; & $clean ../l1.txt | Select-String 'fingerprint|generated' | % { "  $_" }; "  kit-info: $(Get-Content kit-info.json -Raw)"
+"== STAMP 2. older script, dry run (warn only)"; & ./Update-Old.ps1 -SkipConnect *> ../l2.txt; "  exit=$LASTEXITCODE"; & $clean ../l2.txt | Select-String 'older|Download the kit' | Select -First 1 | % { "  $_" }
+"== STAMP 3. older script, -Execute (must stop)"; $n=$Log.Count; try { & ./Update-Old.ps1 -SkipConnect -Execute *> ../l3.txt } catch { "  threw: $($_.Exception.Message.Substring(0,[Math]::Min(120,$_.Exception.Message.Length)))" }; "  exit=$LASTEXITCODE changes=$($Log.Count-$n)"; & $clean ../l3.txt | Select-String 'FAIL|older' | Select -First 2 | % { "  $_" }
+"== STAMP 4. older script, -Execute -AllowOlderKit (allowed)"; $n=$Log.Count; & ./Update-Old.ps1 -SkipConnect -Execute -AllowOlderKit *> ../l4.txt; "  exit=$LASTEXITCODE changes=$($Log.Count-$n)"; & $clean ../l4.txt | Select-String 'WARN|older' | Select -First 1 | % { "  $_" }
+"  kit-info still newest: $((Get-Content kit-info.json -Raw | ConvertFrom-Json).fingerprint)"
+"== LIVE"; & ./Get-LiveSetup.ps1 -SkipConnect *> ../l5.txt; "  exit=$LASTEXITCODE"; & $clean ../l5.txt | Select-String 'OK|WARN|FAIL|Saved' | % { "  $_" }
+$f = Get-ChildItem live-setup-*.json | Select -First 1; if ($f) { $j = Get-Content $f -Raw | ConvertFrom-Json; "  kind=$($j.kind) aa.greeting='$($j.aa.greeting)' options=$(@($j.aa.options | % { "$($_.key)>$($_.targetType):$($_.target)" }) -join ',') holidays=$(@($j.aa.holidays) -join ',') hoursReadable=$($j.aa.hours.readable) complement=$($j.aa.hours.complement) mon=$(@($j.aa.hours.perDay.Monday | % { "$($_.start)-$($_.end)" }) -join ',') closedNow=$($j.aa.closedNow) editors=$(@($j.aa.editors) -join ',')"; $j.queues | % { "  queue $($_.name): agents=$(@($_.agents) -join ',') timeout=$($_.timeout) action=$($_.timeoutAction):$($_.timeoutTarget) routing=$($_.routing) presence=$($_.presence) shown='$($_.displayName)'" } }

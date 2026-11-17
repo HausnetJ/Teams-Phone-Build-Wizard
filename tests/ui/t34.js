@@ -1,0 +1,37 @@
+const { chromium } = require('playwright'); const fs = require('fs');
+(async () => {
+  const b = await chromium.launch(); const ctx = await b.newContext({ viewport: { width: 390, height: 900 } });
+  await ctx.addInitScript(() => { window.__files = []; window.claude = { use: async () => ({ save: async ({ filename, data }) => { window.__files.push({ filename, text: typeof data === 'string' ? data : '' }); return true; } }) }; });
+  const p = await ctx.newPage(); const errs = []; p.on('pageerror', e => errs.push(e.message));
+  await p.goto('file://' + process.cwd() + '/full.html'); await p.waitForTimeout(400);
+  const sw = async n => console.log('  sw', n, await p.evaluate(() => document.documentElement.scrollWidth));
+  await p.click('[data-step="2"]'); await p.waitForTimeout(150);
+  await p.check('[data-sup="priya.shah@example.ca"]'); await p.waitForTimeout(200);
+  console.log('toast:', await p.$eval('.toast', e => e.textContent).catch(() => '-'));
+  await p.uncheck('[data-supq="priya.shah@example.ca"][data-q="Support"]'); await p.waitForTimeout(150);
+  console.log('sup fieldset:', (await p.$eval('fieldset:has([data-sup])', e => e.innerText)).replace(/\s+/g, ' ').slice(0, 400)); await sw('users');
+  await p.click('[data-step="3"]'); await p.waitForTimeout(150);
+  await p.check('#f-queues-0-callbackAs'); await p.waitForTimeout(150);
+  await p.selectOption('#f-queues-1-history-missed', 'AuthorizedUsersAndAgents'); await p.waitForTimeout(150);
+  console.log('q1 hint:', await p.$eval('#f-queues-1-history-answered', e => e.closest('.field').innerText.replace(/\s+/g, ' ')));
+  await sw('queues');
+  await p.click('[data-step="1"]'); await p.waitForTimeout(150);
+  await p.check('#f-e911Alerts-enabled'); await p.waitForTimeout(150);
+  await p.fill('#f-e911Alerts-notify', 'alex.morgan@example.ca; reception@example.ca'); await p.press('#f-e911Alerts-notify', 'Tab'); await sw('locations');
+  await p.click('[data-step="6"]'); await p.waitForTimeout(200);
+  console.log('issues:', (await p.$$eval('.issues li', l => l.map(x => x.innerText.replace(/\s+/g, ' ')))).filter(x => /supervis|call back|911|Premium|presence|pay-as/i.test(x)));
+  const lic = await p.$eval('[data-sec="lic"]', e => e.innerText).catch(() => '');
+  console.log('lic:', lic.split('\n').filter(l => /Premium|Pay-As/i.test(l)).join(' | '));
+  await sw('review');
+  await p.click('[data-step="7"]'); await p.waitForTimeout(150);
+  console.log('manage cmds:', (await p.$$eval('.cmd, code', e => e.map(x => x.textContent))).filter(x => /Supervisors|CallHistory/.test(x)));
+  await sw('manage');
+  await p.click('[data-save-tpl="tpl-update"]'); await p.waitForTimeout(300);
+  for (const [t, n] of [['tpl-build', 'Build-TeamsPhone.ps1']]) { await p.evaluate(([t, n]) => { const x = document.createElement('button'); x.dataset.saveTpl = t; x.dataset.saveName = n; x.id = 'tb-x'; document.body.appendChild(x); }, [t, n]); await p.click('#tb-x'); await p.waitForTimeout(250); }
+  (await p.evaluate(() => window.__files)).forEach(f => fs.writeFileSync('runs/' + f.filename, f.text.replace(/^﻿/, '')));
+  const cfg = (fs.readFileSync('runs/Update-TeamsPhone.ps1', 'utf8').match(/\$Config = @'\r?\n([\s\S]*?)\r?\n'@/) || [])[1];
+  const c = JSON.parse(cfg); console.log('cfg users sup:', JSON.stringify(c.users.map(u => [u.upn, u.supervisor, u.supervises])), 'supervision', JSON.stringify(c.supervision), 'e911', JSON.stringify(c.e911Alerts), 'queues', JSON.stringify(c.queues.map(q => [q.name, q.history, q.callbackAs])));
+  console.log('areas:', (fs.readFileSync('runs/Update-TeamsPhone.ps1', 'utf8').match(/\$Area = @\(([^)]*)\)/) || [])[1]);
+  await p.screenshot({ path: 'shot-sup.png' });
+  console.log('ERR', errs); await b.close();
+})();

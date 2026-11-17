@@ -1,0 +1,129 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+  Reverses what one run of Build-TeamsPhone.ps1 changed, using that run's manifest.
+.DESCRIPTION
+  Generated __GENERATED__ by the Teams Phone Build Wizard for __ORG__.
+  Default is a DRY RUN. Items are undone newest first. Numbers stay in the tenant's
+  inventory: moving ported numbers back to an old carrier is a port-out request, not a script step.
+.EXAMPLE
+  .\Rollback-TeamsPhone.ps1 -RunId TPM-20261102-091500            # dry run
+.EXAMPLE
+  .\Rollback-TeamsPhone.ps1 -RunId TPM-20261102-091500 -Execute   # apply
+#>
+[CmdletBinding()]
+param(
+  [Parameter(Mandatory)][string]$RunId,
+  [switch]$Execute,
+  [switch]$KeepLicenses,
+  [ValidatePattern('^$|^[0-9a-fA-F-]{36}$')][string]$TenantId = '',
+  [switch]$SkipConnect
+)
+
+Set-StrictMode -Version 1.0
+$ErrorActionPreference = 'Stop'
+
+$Root     = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+$SnapDir  = Join-Path (Join-Path $Root 'snapshots') $RunId
+$Manifest = Join-Path $SnapDir 'manifest.json'
+if (-not (Test-Path $Manifest)) { throw "No manifest at $Manifest. Check the run ID (folder names under .\snapshots)." }
+
+$RbId = "RB-$RunId-{0:HHmmss}" -f (Get-Date)
+New-Item -ItemType Directory -Force -Path (Join-Path $Root 'logs') | Out-Null
+Start-Transcript -Path (Join-Path (Join-Path $Root 'logs') "$RbId.log") | Out-Null
+
+function Write-Log {
+  param([string]$Level, [string]$Message)
+  $color = @{ INFO='Gray'; OK='Green'; PLAN='Cyan'; WARN='Yellow'; FAIL='Red' }[$Level]
+  Write-Host ('[{0}] [{1}] [{2,-4}] {3}' -f (Get-Date -Format 'HH:mm:ss'), $RbId, $Level, $Message) -ForegroundColor $color
+}
+
+function Undo {
+  param([string]$What, [scriptblock]$Action)
+  if (-not $Execute) { Write-Log PLAN "WOULD: $What"; return }
+  try { & $Action; Write-Log OK $What } catch { Write-Log FAIL "$What :: $($_.Exception.Message)"; $script:failed++ }
+}
+
+$failed = 0
+# Windows PowerShell 5.1 returns a JSON array as one object; re-enumerate so both versions get a flat list.
+$items = @((Get-Content $Manifest -Raw | ConvertFrom-Json) | ForEach-Object { $_ })
+[array]::Reverse($items)
+$manual = [System.Collections.Generic.List[string]]::new()
+
+try {
+  if (-not $SkipConnect) {
+    $tid = @{}; if ($TenantId) { $tid.TenantId = $TenantId }
+    Connect-MicrosoftTeams @tid | Out-Null
+    Connect-MgGraph -Scopes 'User.ReadWrite.All', 'Organization.Read.All' -NoWelcome @tid
+  }
+  # Teams and Graph must be signed in to the same tenant (Graph can silently reuse an older sign-in).
+  $csTenant = Get-CsTenant -ErrorAction SilentlyContinue
+  $mgCtx = Get-MgContext
+  if (-not $mgCtx) { throw 'Microsoft Graph is not signed in.' }
+  if ($TenantId -and "$($mgCtx.TenantId)" -ne $TenantId) { throw "Microsoft Graph is signed in to tenant $($mgCtx.TenantId), not $TenantId. Run Disconnect-MgGraph and try again." }
+  if ($csTenant -and "$($csTenant.TenantId)" -ne "$($mgCtx.TenantId)") {
+    throw "Teams is signed in to $($csTenant.DisplayName) ($($csTenant.TenantId)) but Microsoft Graph is signed in to tenant $($mgCtx.TenantId) as $($mgCtx.Account). Run Disconnect-MgGraph and Disconnect-MicrosoftTeams, then run this script again with -TenantId <customer tenant ID> and sign in with an account in the customer's tenant."
+  }
+  Write-Log INFO "Tenant $(if ($csTenant) { $csTenant.DisplayName } else { '' }) ($($mgCtx.TenantId)); Graph account $($mgCtx.Account)"
+
+  $skuIds = @{}; Get-MgSubscribedSku -All | ForEach-Object { $skuIds[$_.SkuPartNumber] = $_.SkuId }
+
+  Write-Log INFO "Rolling back $($items.Count) change(s) from $RunId. Mode: $(if ($Execute) { 'EXECUTE' } else { 'DRY RUN' })"
+  $items | Format-Table type, upn, owner, name, number, from, to, sku -AutoSize | Out-String | Write-Host
+
+  if ($Execute) {
+    $answer = Read-Host 'Type EXACTLY: I CONFIRM ROLLBACK'
+    if ($answer -cne 'I CONFIRM ROLLBACK') { throw 'Confirmation phrase not entered. Nothing was changed.' }
+  }
+
+  foreach ($it in $items) {
+    switch ($it.type) {
+      'association'        { Undo "Unlink resource account $($it.raObjectId)" { Remove-CsOnlineApplicationInstanceAssociation -Identities @($it.raObjectId) | Out-Null } }
+      'autoAttendant'      { Undo "Remove auto attendant '$($it.name)'" { Remove-CsAutoAttendant -Identity $it.id } }
+      'callQueue'          { Undo "Remove call queue '$($it.name)'" { Remove-CsCallQueue -Identity $it.id } }
+      'number'             { Undo "Unassign $($it.number) from $($it.upn)" { Remove-CsPhoneNumberAssignment -Identity $it.upn -PhoneNumber $it.number -PhoneNumberType $it.numberType } }
+      'grantDialPlan'      { Undo "Clear dial plan for $($it.upn)" { Grant-CsTenantDialPlan -Identity $it.upn -PolicyName $null } }
+      'grantCallingPolicy' { Undo "Clear calling policy for $($it.upn)" { Grant-CsTeamsCallingPolicy -Identity $it.upn -PolicyName $null } }
+      'callingSettings'    {
+        if ($it.fwd -eq 'simring') { Undo "Turn off ring-mobile for $($it.upn)" { Set-CsUserCallingSettings -Identity $it.upn -IsForwardingEnabled $false | Out-Null } }
+        else { Undo "Turn off unanswered forwarding for $($it.upn)" { Set-CsUserCallingSettings -Identity $it.upn -IsUnansweredEnabled $false | Out-Null } }
+      }
+      'grantSharedCalling' { Undo "Clear Shared Calling for $($it.upn)" { Grant-CsTeamsSharedCallingRoutingPolicy -Identity $it.upn -PolicyName $null } }
+      'sharedCallingPolicy' { Undo "Remove Shared Calling policy '$($it.name)'" { Remove-CsTeamsSharedCallingRoutingPolicy -Identity $it.name } }
+      'voiceEnable'        { Undo "Turn off voice for $($it.upn)" { Set-CsPhoneNumberAssignment -Identity $it.upn -EnterpriseVoiceEnabled $false } }
+      'grantCallerId'      { Undo "Clear caller ID policy for $($it.upn)" { Grant-CsCallingLineIdentity -Identity $it.upn -PolicyName $null } }
+      'callerIdPolicy'     { Undo "Remove caller ID policy '$($it.name)'" { Remove-CsCallingLineIdentity -Identity $it.name } }
+      'grantCallPark'      { Undo "Clear call park policy for $($it.upn)" { Grant-CsTeamsCallParkPolicy -Identity $it.upn -PolicyName $null } }
+      'callParkPolicy'     { Undo "Remove call park policy '$($it.name)'" { Remove-CsTeamsCallParkPolicy -Identity $it.name } }
+      'dialPlan'           { Undo "Remove dial plan '$($it.name)'" { Remove-CsTenantDialPlan -Identity $it.name } }
+      'callingPolicy'      { Undo "Remove calling policy '$($it.name)'" { Remove-CsTeamsCallingPolicy -Identity $it.name } }
+      'civicAddress'       { Undo "Remove emergency address '$($it.description)'" { Remove-CsOnlineLisCivicAddress -CivicAddressId $it.id } }
+      'license' {
+        if ($KeepLicenses) { Write-Log INFO "Keeping license $($it.sku) on $($it.upn) (-KeepLicenses)"; continue }
+        Undo "Remove license $($it.sku) from $($it.upn)" { Set-MgUserLicense -UserId $it.upn -AddLicenses @() -RemoveLicenses @($skuIds[$it.sku]) | Out-Null }
+      }
+      'swap' {
+        # Put the pilot number back (Switch-ToPortedNumbers.ps1 run). The ported number stays in the tenant, unassigned.
+        Undo "Swap $($it.owner) back from $($it.to) to $(if ($it.from) { $it.from } else { 'no number' })" {
+          Remove-CsPhoneNumberAssignment -Identity $it.owner -PhoneNumber $it.to -PhoneNumberType $it.toType
+          if ($it.from) { $back = @{ Identity = $it.owner; PhoneNumber = $it.from; PhoneNumberType = $it.fromType }; if ($it.locationId) { $back.LocationId = $it.locationId }; Set-CsPhoneNumberAssignment @back }
+        }
+      }
+      'pilotNumberOrder'   { $manual.Add("Pilot numbers $(@($it.numbers) -join ', ') were bought (order $($it.orderId)). They stay in the tenant; release them when you're done: New-CsOnlineTelephoneNumberReleaseOrder -TelephoneNumber `"$(@($it.numbers) -join ',')`"") }
+      'raName'             { if ($it.old) { Undo "Rename $($it.upn) back to '$($it.old)'" { Set-CsOnlineApplicationInstance -Identity $it.upn -ApplicationId $it.appId -DisplayName $it.old | Out-Null } } }
+      'resourceAccount'    { $manual.Add("Delete resource account $($it.upn) in Microsoft 365 admin center > Users (kept so it can be reused)") }
+      default              { Write-Log WARN "Unknown manifest item type '$($it.type)'" }
+    }
+  }
+}
+catch { Write-Log FAIL $_.Exception.Message; $failed++ }
+finally {
+  Write-Host ''
+  Write-Host '==== Still manual ====' -ForegroundColor Yellow
+  $manual | ForEach-Object { Write-Host " [ ] $_" }
+  __ROLLBACK_MANUAL__
+  Write-Host ''
+  Write-Host "Failures: $failed. Log: logs\$RbId.log"
+  Stop-Transcript | Out-Null
+}
+exit ([int]($failed -gt 0))

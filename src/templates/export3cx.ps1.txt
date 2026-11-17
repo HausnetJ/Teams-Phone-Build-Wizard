@@ -1,0 +1,188 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+  Read-only export of a 3CX V20 system for the Teams Phone Build Wizard.
+.DESCRIPTION
+  Generated __GENERATED__ by the Teams Phone Build Wizard.
+  Signs in to the 3CX Configuration API (XAPI) with a client ID and API key, then only
+  sends GET requests: users (with forwarding profiles and phones), departments, ring groups,
+  queues, digital receptionists, trunks, inbound rules, DID numbers, holidays, call park,
+  FXS/analog gateways and phones. Writes one JSON file to load into the
+  wizard. Passwords, PINs, keys and provisioning secrets are removed before writing.
+  Nothing on the 3CX system is changed.
+
+  Needs: 3CX V20, an 8SC or higher license, and an API client (Admin Console >
+  Integrations > API) with Configuration API access and a system-wide role.
+.EXAMPLE
+  .\Export-3CX.ps1 -PbxFqdn pbx.customer.ca -ClientId 950
+#>
+[CmdletBinding()]
+param(
+  [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9.-]+(:\d+)?$')][string]$PbxFqdn,
+  [Parameter(Mandatory)][string]$ClientId,
+  [string]$OutFile,
+  [int]$TimeoutSec = 30
+)
+
+Set-StrictMode -Version 1.0
+$ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 may default to old TLS versions; 3CX requires TLS 1.2+.
+if ($PSVersionTable.PSVersion.Major -lt 6) { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 }
+
+$RunId  = 'TCX-{0:yyyyMMdd-HHmmss-fff}' -f (Get-Date)
+$Root   = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+$LogDir = Join-Path $Root 'logs'
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+Start-Transcript -Path (Join-Path $LogDir "$RunId.log") | Out-Null
+$Base = "https://$PbxFqdn"
+
+function Write-Log {
+  param([string]$Level, [string]$Message)
+  $color = @{ INFO='Gray'; OK='Green'; WARN='Yellow'; FAIL='Red' }[$Level]
+  Write-Host ('[{0}] [{1}] [{2,-4}] {3}' -f (Get-Date -Format 'HH:mm:ss'), $RunId, $Level, $Message) -ForegroundColor $color
+}
+
+# ---------------------------------------------------------------- auth
+$script:Secret = $null
+$script:Token  = $null
+function Get-Token {
+  # Works in Windows PowerShell 5.1 and PowerShell 7; the plain key lives only for this request.
+  $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($script:Secret)
+  try { $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+  $body = @{ client_id = $ClientId; client_secret = $plain; grant_type = 'client_credentials' }
+  $plain = $null
+  $resp = Invoke-RestMethod -Method Post -Uri "$Base/connect/token" -Body $body -ContentType 'application/x-www-form-urlencoded' -TimeoutSec $TimeoutSec
+  if (-not $resp.access_token) { throw '3CX did not return an access token. Check the client ID, API key and that Configuration API access is ticked.' }
+  $script:Token = $resp.access_token
+}
+
+function Invoke-Xapi {
+  # GET only. Retries 429/5xx with exponential backoff and jitter; signs in again once on 401.
+  param([string]$Path)
+  $uri = if ($Path -match '^https://') { $Path } else { "$Base/xapi/v1/$Path" }
+  $reauth = $false
+  for ($i = 1; $i -le 5; $i++) {
+    try {
+      return Invoke-RestMethod -Method Get -Uri $uri -Headers @{ Authorization = "Bearer $($script:Token)" } -TimeoutSec $TimeoutSec
+    } catch {
+      $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { }
+      if ($code -eq 401 -and -not $reauth) { $reauth = $true; Get-Token; continue }
+      if ($code -eq 429 -or $code -ge 500) {
+        $delay = [math]::Min(60, 2 * [math]::Pow(2, $i - 1)) + (Get-Random -Minimum 0 -Maximum 3)
+        Write-Log WARN "$Path returned $code; retrying in $delay s ($i of 5)"; Start-Sleep -Seconds $delay; continue
+      }
+      throw
+    }
+  }
+  throw "$Path kept failing after 5 attempts"
+}
+
+function Get-Collection {
+  param([string]$Path)
+  $items = [System.Collections.Generic.List[object]]::new()
+  $next = $Path; $pages = 0
+  while ($next -and $pages -lt 200) {
+    $resp = Invoke-Xapi $next
+    if ($null -ne $resp.value) { foreach ($x in @($resp.value)) { $items.Add($x) } } else { $items.Add($resp) }
+    $next = $resp.'@odata.nextLink'; $pages++
+  }
+  return , $items.ToArray()
+}
+
+function Remove-Secrets {
+  # Drops any property whose name looks like a credential, at any depth.
+  param($Node)
+  if ($null -eq $Node) { return $null }
+  if ($Node -is [System.Collections.IEnumerable] -and $Node -isnot [string] -and $Node -isnot [System.Collections.IDictionary] -and $Node -isnot [pscustomobject]) {
+    return , @($Node | ForEach-Object { Remove-Secrets $_ })
+  }
+  if ($Node -is [pscustomobject]) {
+    $out = [ordered]@{}
+    foreach ($p in $Node.PSObject.Properties) {
+      if ($p.Name -match '(?i)pass|pin$|pincode|secret|token|apikey|authid|authpass|provision|sipid|qrcode|webmeeting.*key') { continue }
+      $out[$p.Name] = Remove-Secrets $p.Value
+    }
+    return [pscustomobject]$out
+  }
+  return $Node
+}
+
+# Entity sets to read. Each is tried with its expansion first, then plain.
+$Sets = [ordered]@{
+  Users         = @('Users?$expand=Groups,ForwardingProfiles,Phones', 'Users?$expand=Groups,ForwardingProfiles', 'Users?$expand=Groups,Phones', 'Users?$expand=Groups', 'Users')
+  Groups        = @('Groups?$expand=Members', 'Groups')
+  RingGroups    = @('RingGroups?$expand=Members', 'RingGroups')
+  Queues        = @('Queues?$expand=Agents', 'Queues')
+  Receptionists = @('Receptionists?$expand=Forwards', 'Receptionists')
+  Trunks        = @('Trunks')
+  InboundRules  = @('InboundRules', 'ReportInboundRules/Pbx.GetInboundRulesData()')
+  DidNumbers    = @('DidNumbers')
+  Holidays      = @('Holidays')
+  Parkings      = @('Parkings')
+  OutboundRules = @('OutboundRules')
+  Fxs           = @('Fxs')
+  Phones        = @('Phones')
+}
+
+$exitCode = 0
+try {
+  Write-Log INFO "3CX export $RunId from $PbxFqdn (read-only)"
+  $script:Secret = Read-Host -AsSecureString "API key for client $ClientId (input hidden; not saved)"
+  Get-Token
+  Write-Log OK 'Signed in to the 3CX Configuration API'
+
+  $version = ''
+  try {
+    $r = Invoke-WebRequest -Method Get -Uri "$Base/xapi/v1/Defs?`$select=Id" -Headers @{ Authorization = "Bearer $($script:Token)" } -TimeoutSec $TimeoutSec
+    $version = "$($r.Headers['X-3CX-Version'])"
+  } catch { Write-Log WARN "Could not read the 3CX version: $($_.Exception.Message)" }
+  if ($version) { Write-Log INFO "3CX version $version" }
+
+  $out = [ordered]@{}
+  foreach ($name in $Sets.Keys) {
+    $done = $false; $lastErr = ''
+    foreach ($path in $Sets[$name]) {
+      try {
+        $items = Get-Collection $path
+        $clean = @(foreach ($it in $items) { Remove-Secrets $it })
+        $out[$name] = [ordered]@{ ok = $true; path = $path; count = $clean.Count; items = $clean }
+        Write-Log OK ("{0,-14} {1,5} item(s)  [{2}]" -f $name, @($items).Count, $path)
+        $done = $true; break
+      } catch { $lastErr = $_.Exception.Message }
+    }
+    if (-not $done) {
+      $out[$name] = [ordered]@{ ok = $false; path = $Sets[$name][-1]; count = 0; items = @(); error = $lastErr }
+      Write-Log WARN "$name could not be read: $lastErr"
+    }
+  }
+
+  $result = [ordered]@{
+    kind        = '3cx-export'
+    version     = 1
+    runId       = $RunId
+    collectedAt = (Get-Date).ToUniversalTime().ToString('o')
+    pbx         = [ordered]@{ fqdn = $PbxFqdn; version = $version; clientId = $ClientId }
+    sets        = $out
+  }
+  if (-not $OutFile) { $OutFile = Join-Path $Root ("3cx-export-{0}-{1:yyyyMMdd}.json" -f ($PbxFqdn -replace '[^\w.-]', '_'), (Get-Date)) }
+  ConvertTo-Json -InputObject $result -Depth 12 | Set-Content -Path $OutFile -Encoding utf8
+  $hash = (Get-FileHash $OutFile -Algorithm SHA256).Hash
+
+  Write-Host ''
+  Write-Host "==== 3CX export summary ($RunId) ====" -ForegroundColor White
+  foreach ($name in $out.Keys) { Write-Host ('{0,-14} {1}' -f $name, $(if ($out[$name].ok) { $out[$name].count } else { 'not available' })) }
+  Write-Host "Output:  $OutFile"
+  Write-Host "SHA-256: $hash"
+  Write-Host 'Load it in the wizard: Tenant step > 3CX export > Load export file.'
+  Write-Host 'When you are finished, delete the API client in 3CX (Integrations > API) or rotate its key.' -ForegroundColor Yellow
+}
+catch {
+  $msg = $_.Exception.Message
+  if ($msg -match '401|invalid_client|unauthorized') { $msg += ' (check the client ID and API key, and that the client has Configuration API access)' }
+  Write-Log FAIL $msg; $exitCode = 1
+}
+finally {
+  $script:Secret = $null; $script:Token = $null
+  Stop-Transcript | Out-Null
+}
+exit $exitCode

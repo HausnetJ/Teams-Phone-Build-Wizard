@@ -1,0 +1,843 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+  Day-to-day changes to the live Teams Phone setup for __ORG__: holidays, greetings, business hours,
+  call queue settings, who may edit greetings in Teams, and "closed today".
+.DESCRIPTION
+  Generated __GENERATED__ by the Teams Phone Build Wizard (Manage step).
+  Edit the change in the wizard (Main line / Call queues steps), download this script, then run it.
+  Default is a DRY RUN: it reads what's live, shows before -> after for each area, and changes nothing.
+  -Execute applies after you type the confirmation. Every change is recorded so it can be undone:
+    .\Update-TeamsPhone.ps1 -Undo UPD-...
+  Areas it never touches: phone numbers, licenses, resource accounts, people's own settings.
+.EXAMPLE
+  .\Update-TeamsPhone.ps1                                  # dry run of the areas picked in the wizard
+.EXAMPLE
+  .\Update-TeamsPhone.ps1 -Area Holidays -Execute          # push just the holiday list
+.EXAMPLE
+  .\Update-TeamsPhone.ps1 -ClosedToday -Execute            # treat today as a holiday (snow day, emergency)
+.EXAMPLE
+  .\Update-TeamsPhone.ps1 -Reopen -Execute                 # undo "closed"
+.EXAMPLE
+  .\Update-TeamsPhone.ps1 -Greeting Business -AudioFile .\welcome.mp3 -Execute   # recorded greeting
+#>
+[CmdletBinding()]
+param(
+  [switch]$Execute,
+  [ValidateSet('Holidays', 'Greetings', 'Hours', 'MenuKeys', 'Queues', 'Names', 'AuthorizedUsers', 'Supervisors', 'CallHistory', 'CallbackNumbers', 'EmergencyAlerts')][string[]]$Area = @(__AREAS__),
+  [switch]$ClosedToday,
+  [ValidatePattern('^$|^\d{4}-\d{2}-\d{2}$')][string]$ClosedUntil = '',
+  [string]$ClosedMessage = '',
+  [switch]$Reopen,
+  [ValidateSet('', 'Business', 'Menu', 'AfterHours', 'Holiday')][string]$Greeting = '',
+  [string]$AudioFile = '',
+  [ValidatePattern('^$|^UPD-')][string]$Undo = '',
+  [ValidatePattern('^$|^[0-9a-fA-F-]{36}$')][string]$TenantId = '',
+  [switch]$SkipConnect,
+  [switch]$AllowOlderKit
+)
+
+Set-StrictMode -Version 1.0
+$ErrorActionPreference = 'Stop'
+if ($PSDefaultParameterValues.ContainsKey('*:ErrorAction')) { $PSDefaultParameterValues.Remove('*:ErrorAction') }
+
+$RunId   = 'UPD-{0:yyyyMMdd-HHmmss-fff}' -f (Get-Date)
+$Root    = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+$LogDir  = Join-Path $Root 'logs'
+$SnapDir = Join-Path (Join-Path $Root 'snapshots') $RunId
+New-Item -ItemType Directory -Force -Path $LogDir, $SnapDir | Out-Null
+Start-Transcript -Path (Join-Path $LogDir "$RunId.log") | Out-Null
+
+$Config = @'
+__CONFIG_JSON__
+'@ | ConvertFrom-Json
+
+$Inv      = [System.Globalization.CultureInfo]::InvariantCulture
+$Manifest = [System.Collections.Generic.List[object]]::new()
+$Plan     = [System.Collections.Generic.List[object]]::new()   # changes found by the dry run: @{ Area; Text; Apply }
+$failed   = 0
+
+# Kit fingerprint: catches running a script from an older download next to a newer one.
+$KitStamp = [pscustomobject]@{ fingerprint = '__FINGERPRINT__'; generated = '__GENERATED_ISO__'; script = "$(Split-Path -Leaf $PSCommandPath)" }
+$KitProblem = ''
+$KitAge = 0
+try {
+  $kitFile = Join-Path $Root 'kit-info.json'
+  $gen = [datetime]::Parse($KitStamp.generated, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+  $KitAge = [int]((Get-Date).ToUniversalTime() - $gen.ToUniversalTime()).TotalDays
+  $newer = $true
+  if (Test-Path $kitFile) {
+    $seen = Get-Content $kitFile -Raw | ConvertFrom-Json
+    $seenGen = [datetime]::Parse("$($seen.generated)", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+    if ("$($seen.fingerprint)" -ne $KitStamp.fingerprint -and $seenGen -gt $gen) {
+      $newer = $false
+      $KitProblem = "This script came from an older download ($($gen.ToLocalTime().ToString('yyyy-MM-dd HH:mm')), settings $($KitStamp.fingerprint)) than one already used in this folder ($($seenGen.ToLocalTime().ToString('yyyy-MM-dd HH:mm')), settings $($seen.fingerprint)). Download the kit again so every script has the same settings, or add -AllowOlderKit if you really mean to run this copy."
+    } elseif ($seenGen -gt $gen) { $newer = $false }
+  }
+  if ($newer) { ConvertTo-Json -InputObject $KitStamp | Set-Content -Path $kitFile -Encoding utf8 }
+} catch { }
+
+function Write-Log {
+  param([string]$Level, [string]$Message)
+  $color = @{ INFO='Gray'; OK='Green'; SKIP='DarkGray'; PLAN='Cyan'; WARN='Yellow'; FAIL='Red' }[$Level]
+  Write-Host ('[{0}] [{1}] [{2,-4}] {3}' -f (Get-Date -Format 'HH:mm:ss'), $RunId, $Level, $Message) -ForegroundColor $color
+}
+# Runs a Teams/Graph call and treats a printed (non-stopping) error as a failure, with a few retries.
+function Invoke-Checked {
+  param([scriptblock]$Script, [string]$What, [int]$Max = 4)
+  for ($i = 1; $i -le $Max; $i++) {
+    try {
+      $before = $global:Error.Count
+      $out = & $Script
+      if ($global:Error.Count -gt $before) { throw $global:Error[0] }
+      return $out
+    } catch {
+      if ($i -eq $Max) { throw "$What failed: $($_.Exception.Message)" }
+      $delay = [math]::Min(60, 5 * [math]::Pow(2, $i - 1)) + (Get-Random -Minimum 0 -Maximum 3)
+      Write-Log WARN "$What failed (attempt $i of $Max): $($_.Exception.Message). Retrying in $delay s"
+      Start-Sleep -Seconds $delay
+    }
+  }
+}
+# Keeps only the settings this module version knows (older modules lack newer policy settings).
+function Test-CmdParam { param([string]$Cmd, [string]$Name) $c = Get-Command $Cmd -ErrorAction SilentlyContinue; if (-not $c) { return $false }; $ps = @($c.Parameters.Keys); if (-not $ps.Count) { return $true }; return $ps -contains $Name }
+function Select-KnownParams {
+  param([string]$Cmd, $Wanted)
+  $out = [ordered]@{}
+  foreach ($k in $Wanted.Keys) { if (Test-CmdParam $Cmd $k) { $out[$k] = $Wanted[$k] } else { Write-Log WARN "This MicrosoftTeams module doesn't know $k yet (skipped). Update-Module MicrosoftTeams to use it." } }
+  return $out
+}
+function Get-Prop { param($Obj, [string[]]$Names) foreach ($n in $Names) { if ($Obj -and $Obj.PSObject.Properties.Name -contains $n) { return $Obj.$n } }; return $null }
+function Get-UserId {
+  param([string]$Upn)
+  $u = Get-MgUser -UserId $Upn -Property id -ErrorAction SilentlyContinue
+  if (-not $u) { throw "User $Upn not found in Entra ID" }
+  return "$($u.Id)"
+}
+function Get-GroupId {
+  param([string]$Mail)
+  $g = Get-MgGroup -Filter "mail eq '$Mail'" -Property id -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $g) { throw "Microsoft 365 group $Mail not found" }
+  return "$($g.Id)"
+}
+# A queue's no-answer target can come back as text or as an object with an Id.
+function Get-TargetText { param($T) $id = Get-Prop $T @('Id'); if ($id) { return "$id" }; return "$T" }
+function Get-NameForId {
+  param([string]$Id)
+  $u = Get-MgUser -UserId $Id -Property userPrincipalName -ErrorAction SilentlyContinue
+  if ($u) { return "$($u.UserPrincipalName)" }
+  return $Id
+}
+function Get-LiveAA {
+  $a = Get-CsAutoAttendant -NameFilter $Config.aa.name -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $Config.aa.name } | Select-Object -First 1
+  if (-not $a) { throw "Auto attendant '$($Config.aa.name)' isn't in Teams. Check the name on the wizard's Main line step." }
+  # Re-read by identity so the object has every call flow and association.
+  return Get-CsAutoAttendant -Identity $a.Identity
+}
+function Get-Schedule { param([string]$Id) if (-not $Id) { return $null }; Get-CsOnlineSchedule -Id $Id -ErrorAction SilentlyContinue }
+$ClosedPrefix = "$($Config.aa.name) closed"
+# The main holiday association: a Holiday association whose schedule isn't a "closed" one.
+function Get-HolidayAssoc {
+  param($AA)
+  foreach ($as in @($AA.CallHandlingAssociations | Where-Object { "$($_.Type)" -eq 'Holiday' })) {
+    $s = Get-Schedule "$($as.ScheduleId)"
+    if (-not $s -or "$($s.Name)" -notlike "$ClosedPrefix*") { return $as }
+  }
+  return $null
+}
+function Get-ClosedAssocs {
+  param($AA)
+  @($AA.CallHandlingAssociations | Where-Object { "$($_.Type)" -eq 'Holiday' } | Where-Object { $s = Get-Schedule "$($_.ScheduleId)"; $s -and "$($s.Name)" -like "$ClosedPrefix*" })
+}
+function Get-Flow { param($AA, [string]$Id) @($AA.CallFlows) | Where-Object { "$($_.Id)" -eq $Id } | Select-Object -First 1 }
+function Get-AfterFlow { param($AA) $as = @($AA.CallHandlingAssociations | Where-Object { "$($_.Type)" -eq 'AfterHours' }) | Select-Object -First 1; if ($as) { Get-Flow $AA "$($as.CallFlowId)" } }
+function Get-PromptText { param($Prompts) $p = @($Prompts) | Select-Object -First 1; if (-not $p) { return '' }; if ("$($p.ActiveType)" -eq 'AudioFile') { return "(recording $((Get-Prop $p.AudioFilePrompt @('FileName','Id'))))" }; return "$($p.TextToSpeechPrompt)" }
+function Get-HolidayDates {
+  param($Schedule)
+  $fixed = Get-Prop $Schedule @('FixedSchedule')
+  $out = foreach ($r in @(Get-Prop $fixed @('DateTimeRanges'))) {
+    $s = Get-Prop $r @('Start')
+    if ($s -is [datetime]) { $s.ToString('yyyy-MM-dd') } else { try { ([datetime]::ParseExact("$s".Split(' ')[0], 'd/M/yyyy', $Inv)).ToString('yyyy-MM-dd') } catch { "$s" } }
+  }
+  @($out | Sort-Object -Unique)
+}
+function New-DayRange { param([string]$From, [string]$To) $a = [datetime]::ParseExact($From, 'yyyy-MM-dd', $Inv); $b = [datetime]::ParseExact($To, 'yyyy-MM-dd', $Inv).AddDays(1); New-CsOnlineDateTimeRange -Start $a.ToString('d/M/yyyy H:mm', $Inv) -End $b.ToString('d/M/yyyy H:mm', $Inv) }
+function New-HoursSchedule {
+  $sched = @{ Name = "$($Config.aa.name) business hours"; WeeklyRecurrentSchedule = $true; Complement = $true }
+  foreach ($d in 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday') {
+    if ($Config.aa.hours.custom) {
+      $r = @($Config.aa.hours.perDay.$d | Where-Object { $_.start -and $_.end } | ForEach-Object { New-CsOnlineTimeRange -Start $_.start -End $_.end })
+      if ($r.Count) { $sched["$($d)Hours"] = $r }
+    } elseif ($Config.aa.hours.days.$d) { $sched["$($d)Hours"] = @(New-CsOnlineTimeRange -Start $Config.aa.hours.start -End $Config.aa.hours.end) }
+  }
+  New-CsOnlineSchedule @sched
+}
+function Get-HoursText {
+  param($Schedule)
+  $w = Get-Prop $Schedule @('WeeklyRecurrentSchedule')
+  if (-not $w) { return '(unknown)' }
+  $parts = foreach ($d in 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday') {
+    $r = @(Get-Prop $w @("$($d)Hours"))
+    if ($r.Count -and $r[0]) { "$($d.Substring(0,3)) " + (($r | ForEach-Object { "$(Get-Prop $_ @('Start'))-$(Get-Prop $_ @('End'))" }) -join ',') }
+  }
+  if ($parts) { ($parts -join ' | ') -replace ':00(?=[-,| ]|$)', '' } else { '(unknown)' }
+}
+function Get-WantedHoursText {
+  $parts = foreach ($d in 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday') {
+    $r = if ($Config.aa.hours.custom) { @($Config.aa.hours.perDay.$d | Where-Object { $_.start -and $_.end } | ForEach-Object { "$($_.start)-$($_.end)" }) } elseif ($Config.aa.hours.days.$d) { @("$($Config.aa.hours.start)-$($Config.aa.hours.end)") } else { @() }
+    if ($r.Count) { "$($d.Substring(0,3)) $($r -join ',')" }
+  }
+  ($parts -join ' | ')
+}
+function New-Prompt {
+  param([string]$Text, [string]$Path)
+  if ($Path) {
+    if (-not (Test-Path $Path)) { throw "Audio file not found: $Path" }
+    if ((Get-Item $Path).Length -gt 5MB) { throw "Audio file is over 5 MB: $Path" }
+    $content = [System.IO.File]::ReadAllBytes((Resolve-Path $Path))
+    $audio = Invoke-Checked -What "upload $Path" -Script { Import-CsOnlineAudioFile -ApplicationId 'OrgAutoAttendant' -FileName (Split-Path $Path -Leaf) -Content $content }
+    return New-CsAutoAttendantPrompt -AudioFilePrompt $audio
+  }
+  return New-CsAutoAttendantPrompt -TextToSpeechPrompt $Text
+}
+# ---------------------------------------------------------------- menu keys
+# A menu option as plain data: key, action, target type and id. Used to compare, describe and undo.
+function Get-OptionData {
+  param($Opt)
+  $ct = Get-Prop $Opt @('CallTarget')
+  [pscustomobject]@{
+    key    = ("$(Get-Prop $Opt @('DtmfResponse'))" -replace '^Tone', '')
+    action = "$(Get-Prop $Opt @('Action'))"
+    type   = "$(Get-Prop $ct @('Type'))"
+    id     = "$(Get-Prop $ct @('Id'))"
+    trans  = [bool](Get-Prop $ct @('EnableTranscription'))
+  }
+}
+function Get-OptionSig { param($D) "$($D.key)|$($D.action)|$($D.type)|$("$($D.id)".ToLower())" }
+# What the wizard wants, resolved to Teams ids (queues go through their router when they have one).
+function Resolve-Target {
+  param([string]$Type, [string]$Value)
+  switch ($Type) {
+    'Queue' {
+      $cfgQ = $Config.queues | Where-Object { $_.name -eq $Value } | Select-Object -First 1
+      if (-not $cfgQ) { throw "Queue '$Value' is not in the wizard config" }
+      $raUpn = if ($cfgQ.alt -and $cfgQ.alt.enabled) { $cfgQ.alt.raUpn } else { $cfgQ.raUpn }
+      $ra = Get-CsOnlineApplicationInstance -Identity $raUpn -ErrorAction SilentlyContinue
+      if (-not $ra) { throw "Resource account $raUpn for queue '$Value' isn't in Teams" }
+      return [pscustomobject]@{ type = 'ApplicationEndpoint'; id = "$($ra.ObjectId)"; label = "queue $Value" }
+    }
+    'User'      { return [pscustomobject]@{ type = 'User'; id = (Get-UserId $Value); label = $Value } }
+    'Voicemail' { return [pscustomobject]@{ type = 'SharedVoicemail'; id = (Get-GroupId $Value); label = "shared voicemail $Value" } }
+    'External'  { return [pscustomobject]@{ type = 'ExternalPstn'; id = "tel:$Value"; label = $Value } }
+    default     { throw "Unknown target type '$Type'" }
+  }
+}
+function Get-WantedOptions {
+  param($Options)
+  @(foreach ($o in @($Options)) {
+    if (-not $o.key) { continue }
+    $t = Resolve-Target $o.targetType $o.target
+    [pscustomobject]@{ key = "$($o.key)"; action = 'TransferCallToTarget'; type = $t.type; id = $t.id; trans = ($t.type -eq 'SharedVoicemail'); label = "$($o.label)"; dest = $t.label }
+  })
+}
+function Get-WantedAfterOptions {
+  if ($Config.aa.afterMode -eq 'menu' -and @($Config.aa.afterOptions).Count) { return Get-WantedOptions $Config.aa.afterOptions }
+  if ($Config.aa.afterAction -eq 'Disconnect' -or -not $Config.aa.afterAction) { return @([pscustomobject]@{ key = 'Automatic'; action = 'DisconnectCall'; type = ''; id = ''; trans = $false; label = ''; dest = 'hang up' }) }
+  $t = Resolve-Target $Config.aa.afterAction $Config.aa.afterTarget
+  return @([pscustomobject]@{ key = 'Automatic'; action = 'TransferCallToTarget'; type = $t.type; id = $t.id; trans = ($t.type -eq 'SharedVoicemail'); label = ''; dest = $t.label })
+}
+function New-OptionFromData {
+  param($D)
+  $dtmf = if ($D.key -eq 'Automatic') { 'Automatic' } else { "Tone$($D.key)" }
+  switch ($D.action) {
+    'TransferCallToTarget' {
+      $ce = @{ Identity = $D.id; Type = $D.type }
+      if ($D.type -eq 'SharedVoicemail' -and $D.trans) { $ce.EnableTranscription = $true }
+      return New-CsAutoAttendantMenuOption -Action TransferCallToTarget -DtmfResponse $dtmf -CallTarget (New-CsAutoAttendantCallableEntity @ce)
+    }
+    'DisconnectCall'         { return New-CsAutoAttendantMenuOption -Action DisconnectCall -DtmfResponse $dtmf }
+    'TransferCallToOperator' { return New-CsAutoAttendantMenuOption -Action TransferCallToOperator -DtmfResponse $dtmf }
+    default { throw "Menu option for key $($D.key) uses '$($D.action)', which this script can't recreate. Change it in Teams admin center." }
+  }
+}
+# Friendly text for a live option, for the dry run.
+function Get-OptionText {
+  param($D)
+  switch ($D.action) {
+    'DisconnectCall'         { return 'hang up' }
+    'TransferCallToOperator' { return 'operator' }
+    'TransferCallToTarget' {
+      switch ($D.type) {
+        'User'            { return (Get-NameForId $D.id) }
+        'SharedVoicemail' { $g = Get-MgGroup -GroupId $D.id -Property mail -ErrorAction SilentlyContinue; return "shared voicemail $(if ($g) { $g.Mail } else { $D.id })" }
+        'ExternalPstn'    { return ($D.id -replace '^tel:', '') }
+        'ApplicationEndpoint' {
+          foreach ($q in $Config.queues) { foreach ($u in @($q.raUpn, $(if ($q.alt -and $q.alt.enabled) { $q.alt.raUpn }))) { if ($u) { $ra = Get-CsOnlineApplicationInstance -Identity $u -ErrorAction SilentlyContinue; if ($ra -and "$($ra.ObjectId)" -eq $D.id) { return "queue $($q.name)" } } } }
+          return "app $($D.id)"
+        }
+        default { return "$($D.type) $($D.id)" }
+      }
+    }
+    default { return $D.action }
+  }
+}
+
+function Save-AA {
+  param($AA, [string]$What)
+  Invoke-Checked -What $What -Script { Set-CsAutoAttendant -Instance $AA }
+}
+
+$exitCode = 0
+try {
+  Write-Log INFO "Run $RunId for $($Config.tenant.orgName). Mode: $(if ($Execute) { 'EXECUTE' } else { 'DRY RUN (no changes)' })"
+  if ($KitProblem) { if ($Execute -and -not $AllowOlderKit) { throw $KitProblem } else { Write-Log WARN $KitProblem } }
+  elseif ($KitAge -gt 30) { Write-Log WARN "This script was generated $KitAge days ago (settings $($KitStamp.fingerprint)). If the wizard has changed since, download it again." }
+  else { Write-Log INFO "Settings fingerprint $($KitStamp.fingerprint)" }
+  if (-not $SkipConnect) {
+    $tid = @{}; if ($TenantId) { $tid.TenantId = $TenantId }
+    Connect-MicrosoftTeams @tid | Out-Null
+    Connect-MgGraph -Scopes 'User.Read.All', 'Group.Read.All' -NoWelcome @tid
+  }
+  $csTenant = Get-CsTenant -ErrorAction SilentlyContinue; $mgCtx = Get-MgContext
+  if (-not $mgCtx) { throw 'Microsoft Graph is not signed in.' }
+  if ($csTenant -and "$($csTenant.TenantId)" -ne "$($mgCtx.TenantId)") { throw "Teams ($($csTenant.TenantId)) and Microsoft Graph ($($mgCtx.TenantId)) are signed in to different tenants. Run Disconnect-MgGraph and Disconnect-MicrosoftTeams, then try again with -TenantId." }
+  Write-Log INFO "Tenant $(if ($csTenant) { $csTenant.DisplayName }) ($($mgCtx.TenantId))"
+
+  # ---------------------------------------------------------------- undo a previous run
+  if ($Undo) {
+    $mf = Join-Path (Join-Path (Join-Path $Root 'snapshots') $Undo) 'manifest.json'
+    if (-not (Test-Path $mf)) { throw "No change record for $Undo (looked for $mf)." }
+    $items = @((Get-Content $mf -Raw | ConvertFrom-Json) | ForEach-Object { $_ }); [array]::Reverse($items)
+    foreach ($it in $items) {
+      $desc = switch ($it.type) {
+        'schedule'   { "Put the $($it.assocType) schedule back" }
+        'newHoliday' { 'Remove the holiday handling that was added' }
+        'greeting'   { "Put the $($it.which) greeting back to: $($it.oldText)" }
+        'queue'      { "Put queue '$($it.name)' settings back" }
+        'closed'     { 'Remove the "closed" period' }
+        'authorized' { 'Put the authorized users back' }
+        'raName'     { "Rename $($it.upn) back to '$($it.old)'" }
+        'menu'       { "Put the $($it.which) menu keys back" }
+        default      { "Unknown record $($it.type)" }
+      }
+      $Plan.Add([pscustomobject]@{ Area = 'Undo'; Text = $desc; Apply = [scriptblock]::Create('') ; Item = $it })
+      Write-Log PLAN "UNDO: $desc"
+    }
+    if (-not $Execute) { Write-Log INFO 'Dry run complete. Add -Execute to undo.'; return }
+    if ((Read-Host 'Type EXACTLY: I CONFIRM CHANGE') -cne 'I CONFIRM CHANGE') { throw 'Confirmation phrase not entered. Nothing was changed.' }
+    foreach ($it in $items) {
+      try {
+        switch ($it.type) {
+          'schedule' {
+            $aaObj = Get-LiveAA
+            $as = @($aaObj.CallHandlingAssociations | Where-Object { "$($_.ScheduleId)" -eq "$($it.newScheduleId)" }) | Select-Object -First 1
+            if ($as) { $as.ScheduleId = "$($it.oldScheduleId)"; Save-AA $aaObj "restore $($it.assocType) schedule" }
+          }
+          'newHoliday' {
+            $aaObj = Get-LiveAA
+            $aaObj.CallHandlingAssociations = @($aaObj.CallHandlingAssociations | Where-Object { "$($_.ScheduleId)" -ne "$($it.scheduleId)" })
+            $aaObj.CallFlows = @($aaObj.CallFlows | Where-Object { "$($_.Id)" -ne "$($it.flowId)" })
+            Save-AA $aaObj 'remove added holiday handling'
+          }
+          'closed' {
+            $aaObj = Get-LiveAA
+            $aaObj.CallHandlingAssociations = @($aaObj.CallHandlingAssociations | Where-Object { "$($_.ScheduleId)" -ne "$($it.scheduleId)" })
+            $aaObj.CallFlows = @($aaObj.CallFlows | Where-Object { "$($_.Id)" -ne "$($it.flowId)" })
+            Save-AA $aaObj 'remove closed period'
+          }
+          'greeting' {
+            $aaObj = Get-LiveAA
+            $prompt = $null
+            if ($it.oldAudioId) {
+              try { $af = Get-CsOnlineAudioFile -ApplicationId 'OrgAutoAttendant' -Identity $it.oldAudioId; $prompt = New-CsAutoAttendantPrompt -AudioFilePrompt $af } catch { Write-Log WARN "The old recording can't be restored automatically; re-upload it with -Greeting $($it.which) -AudioFile <file>." }
+            } else { $prompt = New-CsAutoAttendantPrompt -TextToSpeechPrompt "$($it.oldText)" }
+            if ($prompt) {
+              switch ($it.which) {
+                'Business'   { $aaObj.DefaultCallFlow.Greetings = @($prompt) }
+                'Menu'       { $aaObj.DefaultCallFlow.Menu.Prompts = @($prompt) }
+                'AfterHours' { (Get-AfterFlow $aaObj).Greetings = @($prompt) }
+                'Holiday'    { $f = Get-Flow $aaObj "$($it.flowId)"; if ($f) { $f.Greetings = @($prompt) } }
+              }
+              Save-AA $aaObj "restore $($it.which) greeting"
+            }
+          }
+          'queue' {
+            $cq = Get-CsCallQueue -Identity $it.id
+            $p = @{ Identity = $it.id; Users = @($it.old.users | Where-Object { $_ }); TimeoutThreshold = [int]$it.old.timeout; TimeoutAction = "$($it.old.timeoutAction)"; RoutingMethod = "$($it.old.routing)"; PresenceBasedRouting = [bool]$it.old.presence }
+            if ($it.old.timeoutTarget) { $p.TimeoutActionTarget = "$($it.old.timeoutTarget)" }
+            Invoke-Checked -What "restore queue $($it.name)" -Script { Set-CsCallQueue @p | Out-Null }
+          }
+          'menu' {
+            $aaObj = Get-LiveAA
+            $menu = switch ($it.which) { 'Business' { $aaObj.DefaultCallFlow.Menu } default { $f = Get-Flow $aaObj "$($it.flowId)"; if ($f) { $f.Menu } } }
+            if ($menu) { $menu.MenuOptions = @(@($it.old) | ForEach-Object { New-OptionFromData $_ }); Save-AA $aaObj "restore $($it.which) menu keys" }
+          }
+          'raName' { Invoke-Checked -What "rename $($it.upn)" -Script { Set-CsOnlineApplicationInstance -Identity $it.upn -ApplicationId $it.appId -DisplayName $it.old | Out-Null } }
+          'authorized' {
+            if ($it.PSObject.Properties.Name -notcontains 'aaChanged' -or $it.aaChanged) {
+              $aaObj = Get-LiveAA
+              $prop = if ($aaObj.PSObject.Properties.Name -contains 'AuthorizedUsers') { 'AuthorizedUsers' } else { 'AuthorizedUser' }
+              $aaObj.$prop = @($it.aaOld | Where-Object { $_ }); Save-AA $aaObj 'restore auto attendant authorized users'
+            }
+            foreach ($q in @($it.queues)) { Invoke-Checked -What "restore authorized users on $($q.name)" -Script { Set-CsCallQueue -Identity $q.id -AuthorizedUsers @($q.old | Where-Object { $_ }) | Out-Null } }
+            foreach ($g in @($it.grants)) { Invoke-Checked -What "restore policy for $($g.upn)" -Script { Grant-CsTeamsVoiceApplicationsPolicy -Identity $g.upn -PolicyName $(if ($g.old) { "$($g.old)" } else { $null }) } }
+            foreach ($pl in @($it.policies | Where-Object { $_ })) {
+              if ($pl.created) { Invoke-Checked -What "remove policy $($pl.name)" -Script { Remove-CsTeamsVoiceApplicationsPolicy -Identity $pl.name } }
+              elseif ($pl.old) { $hp = @{ Identity = $pl.name }; foreach ($pr in $pl.old.PSObject.Properties) { $hp[$pr.Name] = $pr.Value }; Invoke-Checked -What "restore policy $($pl.name)" -Script { Set-CsTeamsVoiceApplicationsPolicy @hp } }
+            }
+          }
+          'history' {
+            if ($it.old) { Invoke-Checked -What "restore shared call history on $($it.name)" -Script { Set-CsCallQueue -Identity $it.id -SharedCallQueueHistoryTemplateId $it.old | Out-Null } }
+            else {
+              try { Invoke-Checked -Max 1 -What "turn off shared call history on $($it.name)" -Script { Set-CsCallQueue -Identity $it.id -SharedCallQueueHistoryTemplateId $null | Out-Null } }
+              catch { Write-Log WARN "Couldn't clear the template on '$($it.name)' by script. Teams admin center > Voice > Call queues > $($it.name) > Shared call history template > None." }
+            }
+            if ($it.createdTemplate) { try { & "Remove-$($it.verb)" -Identity $it.templateId -ErrorAction Stop } catch { Write-Log WARN "Template $($it.templateId) kept (another queue may use it)." } }
+          }
+          'obo' { Invoke-Checked -What "restore call-out numbers on $($it.name)" -Script { Set-CsCallQueue -Identity $it.id -OboResourceAccountIds @($it.old | Where-Object { $_ }) | Out-Null } }
+          'e911alerts' {
+            foreach ($g in @($it.grants)) { Invoke-Checked -What "restore 911 policy for $($g.upn)" -Script { Grant-CsTeamsEmergencyCallingPolicy -Identity $g.upn -PolicyName $(if ($g.old) { "$($g.old)" } else { $null }) } }
+            if ($it.created) { Invoke-Checked -What "remove $($it.name)" -Script { Remove-CsTeamsEmergencyCallingPolicy -Identity $it.name } }
+            elseif ($it.old) { $hp = @{ Identity = $it.name }; foreach ($pr in $it.old.PSObject.Properties) { $hp[$pr.Name] = $pr.Value }; if ($hp.Count -gt 1) { Invoke-Checked -What "restore $($it.name)" -Script { Set-CsTeamsEmergencyCallingPolicy @hp } } }
+          }
+        }
+        Write-Log OK "Undone: $($it.type)"
+      } catch { Write-Log FAIL "Undo $($it.type): $($_.Exception.Message)"; $failed++ }
+    }
+    return
+  }
+
+  if ('Supervisors' -in $Area -and 'AuthorizedUsers' -notin $Area) { $Area = @($Area) + 'AuthorizedUsers' }
+  $Blockers = [System.Collections.Generic.List[string]]::new()
+  # ---------------------------------------------------------------- read what's live
+  $aaLive = if ($Config.aa.enabled) { Get-LiveAA } else { $null }
+  ConvertTo-Json -InputObject $aaLive -Depth 10 | Set-Content (Join-Path $SnapDir 'autoAttendant.before.json') -Encoding utf8
+  $queuesLive = @{}
+  foreach ($q in $Config.queues) {
+    $cq = Get-CsCallQueue -NameFilter $q.name -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $q.name } | Select-Object -First 1
+    if ($cq) { $queuesLive[$q.name] = $cq }
+  }
+  ConvertTo-Json -InputObject @($queuesLive.Values) -Depth 8 | Set-Content (Join-Path $SnapDir 'callQueues.before.json') -Encoding utf8
+  Get-ChildItem $SnapDir -Filter *.json | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name } | Set-Content (Join-Path $SnapDir 'SHA256SUMS') -Encoding ascii
+
+  # ---------------------------------------------------------------- closed today / reopen
+  if ($ClosedToday) {
+    if (-not $aaLive) { throw 'There is no auto attendant in the plan.' }
+    $from = (Get-Date).ToString('yyyy-MM-dd'); $to = if ($ClosedUntil) { $ClosedUntil } else { $from }
+    $msg = if ($ClosedMessage) { $ClosedMessage } elseif ($Config.aa.holidayGreeting) { $Config.aa.holidayGreeting } else { "Our office is closed today. Please leave a message and we'll call you back." }
+    $Plan.Add([pscustomobject]@{ Area = 'Closed'; Text = "Main line answers as closed from $from to $to, then reopens by itself. Message: $msg"; Apply = {
+      $aaObj = Get-LiveAA
+      $after = Get-AfterFlow $aaObj
+      $sch = Invoke-Checked -What 'closed schedule' -Script { New-CsOnlineSchedule -Name "$ClosedPrefix $from" -FixedSchedule -DateTimeRanges @(New-DayRange $from $to) }
+      $flow = New-CsAutoAttendantCallFlow -Name "Closed $from" -Greetings @(New-CsAutoAttendantPrompt -TextToSpeechPrompt $msg) -Menu $after.Menu
+      $aaObj.CallFlows += @($flow)
+      $aaObj.CallHandlingAssociations += @(New-CsAutoAttendantCallHandlingAssociation -Type Holiday -ScheduleId $sch.Id -CallFlowId $flow.Id)
+      Save-AA $aaObj 'closed period'
+      $Manifest.Add([pscustomobject]@{ type = 'closed'; scheduleId = "$($sch.Id)"; flowId = "$($flow.Id)" })
+    } })
+  }
+  elseif ($Reopen) {
+    $closed = @(Get-ClosedAssocs $aaLive)
+    if (-not $closed.Count) { Write-Log OK 'The main line is not set to closed. Nothing to do.' }
+    else {
+      $Plan.Add([pscustomobject]@{ Area = 'Reopen'; Text = "Remove $($closed.Count) closed period(s) so the main line follows normal hours again"; Apply = {
+        $aaObj = Get-LiveAA
+        $ids = @(Get-ClosedAssocs $aaObj | ForEach-Object { "$($_.ScheduleId)" }); $flows = @(Get-ClosedAssocs $aaObj | ForEach-Object { "$($_.CallFlowId)" })
+        $aaObj.CallHandlingAssociations = @($aaObj.CallHandlingAssociations | Where-Object { $ids -notcontains "$($_.ScheduleId)" })
+        $aaObj.CallFlows = @($aaObj.CallFlows | Where-Object { $flows -notcontains "$($_.Id)" })
+        Save-AA $aaObj 'reopen'
+        foreach ($id in $ids) { try { Remove-CsOnlineSchedule -Id $id -ErrorAction SilentlyContinue } catch { } }
+      } })
+    }
+  }
+  # ---------------------------------------------------------------- one recorded greeting
+  elseif ($Greeting) {
+    if ($AudioFile -and -not (Test-Path $AudioFile)) { throw "Audio file not found: $AudioFile (put it in the same folder as this script, or give the full path)." }
+    if ($AudioFile -and (Get-Item $AudioFile).Length -gt 5MB) { throw "Audio file is over 5 MB: $AudioFile" }
+    if ($AudioFile -and [IO.Path]::GetExtension($AudioFile).ToLower() -notin '.mp3', '.wav', '.wma') { throw "Teams plays MP3, WAV or WMA files only: $AudioFile" }
+    if (-not $AudioFile) { throw '-Greeting needs -AudioFile <path to .mp3/.wav/.wma> (or use -Area Greetings to push the text greetings from the wizard).' }
+    $flowFor = { param($a) switch ($Greeting) { 'Business' { $a.DefaultCallFlow } 'Menu' { $a.DefaultCallFlow } 'AfterHours' { Get-AfterFlow $a } 'Holiday' { $h = Get-HolidayAssoc $a; if ($h) { Get-Flow $a "$($h.CallFlowId)" } } } }
+    $f = & $flowFor $aaLive
+    if (-not $f) { throw "The live auto attendant has no $Greeting call flow yet." }
+    $cur = if ($Greeting -eq 'Menu') { Get-PromptText $f.Menu.Prompts } else { Get-PromptText $f.Greetings }
+    $Plan.Add([pscustomobject]@{ Area = 'Greetings'; Text = "$Greeting greeting: '$cur' -> recording $(Split-Path $AudioFile -Leaf)"; Apply = {
+      $aaObj = Get-LiveAA; $fl = & $flowFor $aaObj
+      $old = if ($Greeting -eq 'Menu') { @($fl.Menu.Prompts)[0] } else { @($fl.Greetings)[0] }
+      $prompt = New-Prompt -Path $AudioFile
+      if ($Greeting -eq 'Menu') { $fl.Menu.Prompts = @($prompt) } else { $fl.Greetings = @($prompt) }
+      Save-AA $aaObj "$Greeting greeting"
+      $Manifest.Add([pscustomobject]@{ type = 'greeting'; which = $Greeting; oldText = "$($old.TextToSpeechPrompt)"; oldAudioId = "$(Get-Prop $old.AudioFilePrompt @('Id'))"; flowId = "$($fl.Id)" })
+    } })
+  }
+  else {
+    # ---------------------------------------------------------------- holidays
+    if ('Holidays' -in $Area -and $aaLive) {
+      $want = @($Config.aa.holidays | ForEach-Object { $_.date } | Where-Object { $_ } | Sort-Object -Unique)
+      $assoc = Get-HolidayAssoc $aaLive
+      $have = if ($assoc) { @(Get-HolidayDates (Get-Schedule "$($assoc.ScheduleId)")) } else { @() }
+      $add = @($want | Where-Object { $have -notcontains $_ }); $drop = @($have | Where-Object { $want -notcontains $_ })
+      if (-not $add.Count -and -not $drop.Count) { Write-Log SKIP "Holidays: live list already matches ($($want.Count) dates)" }
+      else {
+        $names = @{}; foreach ($h in $Config.aa.holidays) { $names[$h.date] = $h.name }
+        $Plan.Add([pscustomobject]@{ Area = 'Holidays'; Text = "Holidays: add $(if ($add.Count) { ($add | ForEach-Object { "$_ $($names[$_])" }) -join ', ' } else { 'none' }); remove $(if ($drop.Count) { $drop -join ', ' } else { 'none' })"; Apply = {
+          $aaObj = Get-LiveAA; $as = Get-HolidayAssoc $aaObj
+          if (-not $want.Count) {
+            if ($as) {
+              $aaObj.CallHandlingAssociations = @($aaObj.CallHandlingAssociations | Where-Object { "$($_.ScheduleId)" -ne "$($as.ScheduleId)" })
+              Save-AA $aaObj 'remove holidays'
+              $Manifest.Add([pscustomobject]@{ type = 'note'; text = 'Holiday handling removed; re-add holidays and run again to restore.' })
+            }
+            return
+          }
+          $ranges = @($want | ForEach-Object { New-DayRange $_ $_ })
+          $sch = Invoke-Checked -What 'holiday schedule' -Script { New-CsOnlineSchedule -Name "$($Config.aa.name) holidays" -FixedSchedule -DateTimeRanges $ranges }
+          if ($as) {
+            $old = "$($as.ScheduleId)"; $as.ScheduleId = $sch.Id
+            Save-AA $aaObj 'holiday schedule'
+            $Manifest.Add([pscustomobject]@{ type = 'schedule'; assocType = 'Holiday'; oldScheduleId = $old; newScheduleId = "$($sch.Id)" })
+          } else {
+            $after = Get-AfterFlow $aaObj
+            $flow = New-CsAutoAttendantCallFlow -Name 'Holiday' -Greetings @(New-CsAutoAttendantPrompt -TextToSpeechPrompt $(if ($Config.aa.holidayGreeting) { $Config.aa.holidayGreeting } else { 'Our office is closed for the holiday.' })) -Menu $after.Menu
+            $aaObj.CallFlows += @($flow)
+            $aaObj.CallHandlingAssociations += @(New-CsAutoAttendantCallHandlingAssociation -Type Holiday -ScheduleId $sch.Id -CallFlowId $flow.Id)
+            Save-AA $aaObj 'add holiday handling'
+            $Manifest.Add([pscustomobject]@{ type = 'newHoliday'; scheduleId = "$($sch.Id)"; flowId = "$($flow.Id)" })
+          }
+        } })
+      }
+    }
+    # ---------------------------------------------------------------- business hours
+    if ('Hours' -in $Area -and $aaLive) {
+      $as = @($aaLive.CallHandlingAssociations | Where-Object { "$($_.Type)" -eq 'AfterHours' }) | Select-Object -First 1
+      if (-not $as) { Write-Log WARN 'Hours: the live auto attendant has no after-hours handling; it answers the same 24/7. Add hours in Teams admin center once, then this script can change them.' }
+      else {
+        $cur = Get-HoursText (Get-Schedule "$($as.ScheduleId)"); $new = Get-WantedHoursText
+        if ($cur -eq $new) { Write-Log SKIP "Hours: already $new" }
+        else {
+          $Plan.Add([pscustomobject]@{ Area = 'Hours'; Text = "Business hours: $cur -> $new ($($Config.tenant.timeZone))"; Apply = {
+            $aaObj = Get-LiveAA; $a2 = @($aaObj.CallHandlingAssociations | Where-Object { "$($_.Type)" -eq 'AfterHours' }) | Select-Object -First 1
+            $sch = Invoke-Checked -What 'business hours schedule' -Script { New-HoursSchedule }
+            $old = "$($a2.ScheduleId)"; $a2.ScheduleId = $sch.Id
+            Save-AA $aaObj 'business hours'
+            $Manifest.Add([pscustomobject]@{ type = 'schedule'; assocType = 'AfterHours'; oldScheduleId = $old; newScheduleId = "$($sch.Id)" })
+          } })
+        }
+      }
+    }
+    # ---------------------------------------------------------------- text greetings
+    if ('Greetings' -in $Area -and $aaLive) {
+      $hAs = Get-HolidayAssoc $aaLive
+      $targets = @(
+        [pscustomobject]@{ Which = 'Business';   Want = "$($Config.aa.greeting)";        Get = { param($a) $a.DefaultCallFlow }; Menu = $false }
+        [pscustomobject]@{ Which = 'Menu';       Want = "$($Config.aa.menuPrompt)";      Get = { param($a) $a.DefaultCallFlow }; Menu = $true }
+        [pscustomobject]@{ Which = 'AfterHours'; Want = "$($Config.aa.afterGreeting)";   Get = { param($a) Get-AfterFlow $a }; Menu = $false }
+        [pscustomobject]@{ Which = 'Holiday';    Want = "$($Config.aa.holidayGreeting)"; Get = { param($a) $h = Get-HolidayAssoc $a; if ($h) { Get-Flow $a "$($h.CallFlowId)" } }; Menu = $false }
+      )
+      if ($Config.aa.afterMode -eq 'menu') { $targets += [pscustomobject]@{ Which = 'AfterHoursMenu'; Want = "$($Config.aa.afterMenuPrompt)"; Get = { param($a) Get-AfterFlow $a }; Menu = $true } }
+      foreach ($tg in $targets) {
+        if (-not $tg.Want) { continue }
+        $f = & $tg.Get $aaLive
+        if (-not $f) { if ($tg.Which -eq 'Holiday') { Write-Log SKIP 'Holiday greeting: no holiday handling yet (add holidays first)' }; continue }
+        $cur = if ($tg.Menu) { Get-PromptText $f.Menu.Prompts } else { Get-PromptText $f.Greetings }
+        if ($cur -eq $tg.Want) { Write-Log SKIP "$($tg.Which) greeting: unchanged"; continue }
+        if ($cur -like '(recording*') { Write-Log WARN "$($tg.Which) greeting is a recording today; pushing text will replace it." }
+        $Plan.Add([pscustomobject]@{ Area = 'Greetings'; Text = "$($tg.Which) greeting: '$cur' -> '$($tg.Want)'"; Item = $tg; Apply = {
+          param($t)
+          $aaObj = Get-LiveAA; $fl = & $t.Get $aaObj
+          $old = if ($t.Menu) { @($fl.Menu.Prompts)[0] } else { @($fl.Greetings)[0] }
+          $prompt = New-CsAutoAttendantPrompt -TextToSpeechPrompt $t.Want
+          if ($t.Menu) { $fl.Menu.Prompts = @($prompt) } else { $fl.Greetings = @($prompt) }
+          Save-AA $aaObj "$($t.Which) greeting"
+          $Manifest.Add([pscustomobject]@{ type = 'greeting'; which = $(if ($t.Which -eq 'AfterHoursMenu') { 'AfterHours' } else { $t.Which }); oldText = "$($old.TextToSpeechPrompt)"; oldAudioId = "$(Get-Prop $old.AudioFilePrompt @('Id'))"; flowId = "$($fl.Id)" })
+        } })
+      }
+    }
+    # ---------------------------------------------------------------- call queues
+    if ('Queues' -in $Area) {
+      foreach ($q in $Config.queues) {
+        $cq = $queuesLive[$q.name]
+        if (-not $cq) { Write-Log WARN "Queue '$($q.name)' isn't in Teams; run the build to create it."; continue }
+        $wantUsers = @($q.agents -split '[,;\s]+' | Where-Object { $_ } | ForEach-Object { Get-UserId $_ })
+        $haveUsers = @(@(Get-Prop $cq @('Users')) + @(@(Get-Prop $cq @('Agents')) | ForEach-Object { Get-Prop $_ @('ObjectId') }) | Where-Object { $_ } | ForEach-Object { "$_" } | Select-Object -Unique)
+        $wantTimeout = [int]([math]::Max(15, [math]::Round([int]$q.timeout / 15) * 15))
+        $wantAction = switch ($q.timeoutAction) { 'Voicemail' { 'SharedVoicemail' } 'User' { 'Forward' } 'External' { 'Forward' } default { 'Disconnect' } }
+        $wantTarget = switch ($q.timeoutAction) { 'Voicemail' { Get-GroupId $q.timeoutTarget } 'User' { Get-UserId $q.timeoutTarget } 'External' { "tel:$($q.timeoutTarget)" } default { '' } }
+        $changes = @()
+        $addU = @($wantUsers | Where-Object { $haveUsers -notcontains $_ }); $dropU = @($haveUsers | Where-Object { $wantUsers -notcontains $_ })
+        if ($addU.Count) { $changes += "add $(@($addU | ForEach-Object { Get-NameForId $_ }) -join ', ')" }
+        if ($dropU.Count) { $changes += "remove $(@($dropU | ForEach-Object { Get-NameForId $_ }) -join ', ')" }
+        if ([int]$cq.TimeoutThreshold -ne $wantTimeout) { $changes += "timeout $($cq.TimeoutThreshold)s -> $($wantTimeout)s" }
+        $haveTarget = Get-TargetText (Get-Prop $cq @('TimeoutActionTarget'))
+        if ("$($cq.TimeoutAction)" -ne $wantAction -or ($wantTarget -and $haveTarget -ne $wantTarget)) { $changes += "no answer -> $wantAction $($q.timeoutTarget)" }
+        if ("$($cq.RoutingMethod)" -ne "$($q.routing)") { $changes += "routing $($cq.RoutingMethod) -> $($q.routing)" }
+        if ([bool]$cq.PresenceBasedRouting -ne [bool]$q.presence) { $changes += "skip busy people: $([bool]$q.presence)" }
+        if (-not $changes.Count) { Write-Log SKIP "Queue '$($q.name)': unchanged"; continue }
+        $old = [pscustomobject]@{ users = $haveUsers; timeout = [int]$cq.TimeoutThreshold; timeoutAction = "$($cq.TimeoutAction)"; timeoutTarget = $haveTarget; routing = "$($cq.RoutingMethod)"; presence = [bool]$cq.PresenceBasedRouting }
+        $p = @{ Identity = "$($cq.Identity)"; Users = $wantUsers; TimeoutThreshold = $wantTimeout; TimeoutAction = $wantAction; RoutingMethod = "$($q.routing)"; PresenceBasedRouting = [bool]$q.presence }
+        if ($wantTarget) { $p.TimeoutActionTarget = $wantTarget }
+        $Plan.Add([pscustomobject]@{ Area = 'Queues'; Text = "Queue '$($q.name)': $($changes -join '; ')"; Item = [pscustomobject]@{ p = $p; old = $old; name = $q.name }; Apply = {
+          param($t)
+          $pp = $t.p
+          Invoke-Checked -What "queue $($t.name)" -Script { Set-CsCallQueue @pp | Out-Null }
+          $Manifest.Add([pscustomobject]@{ type = 'queue'; id = $t.p.Identity; name = $t.name; old = $t.old })
+        } })
+      }
+    }
+    # ---------------------------------------------------------------- menu keys (business hours, after hours, holidays)
+    if ('MenuKeys' -in $Area -and $aaLive) {
+      $wantBiz = Get-WantedOptions $Config.aa.options
+      $wantAfter = Get-WantedAfterOptions
+      $menus = @([pscustomobject]@{ Which = 'Business'; Flow = $aaLive.DefaultCallFlow; Want = $wantBiz })
+      $af = Get-AfterFlow $aaLive; if ($af) { $menus += [pscustomobject]@{ Which = 'AfterHours'; Flow = $af; Want = $wantAfter } }
+      $hAs = Get-HolidayAssoc $aaLive; if ($hAs) { $hf = Get-Flow $aaLive "$($hAs.CallFlowId)"; if ($hf) { $menus += [pscustomobject]@{ Which = 'Holiday'; Flow = $hf; Want = $wantAfter } } }
+      foreach ($mn in $menus) {
+        $have = @(@($mn.Flow.Menu.MenuOptions) | Where-Object { $_ } | ForEach-Object { Get-OptionData $_ })
+        $haveSig = @($have | ForEach-Object { Get-OptionSig $_ } | Sort-Object); $wantSig = @($mn.Want | ForEach-Object { Get-OptionSig $_ } | Sort-Object)
+        if (($haveSig -join ';') -eq ($wantSig -join ';')) { Write-Log SKIP "$($mn.Which) menu keys: unchanged"; continue }
+        $diff = @()
+        foreach ($w in $mn.Want) { $h = $have | Where-Object { $_.key -eq $w.key } | Select-Object -First 1
+          if (-not $h) { $diff += "add $($w.key) -> $($w.dest)" } elseif ((Get-OptionSig $h) -ne (Get-OptionSig $w)) { $diff += "change $($w.key): $(Get-OptionText $h) -> $($w.dest)" } }
+        foreach ($h in $have) { if (-not ($mn.Want | Where-Object { $_.key -eq $h.key })) { $diff += "remove $($h.key) ($(Get-OptionText $h))" } }
+        foreach ($h in $have) { if ($h.action -notin 'TransferCallToTarget', 'DisconnectCall', 'TransferCallToOperator') { Write-Log WARN "$($mn.Which) key $($h.key) uses '$($h.action)' (set in Teams admin center); pushing replaces it." } }
+        $Plan.Add([pscustomobject]@{ Area = 'MenuKeys'; Text = "$($mn.Which) menu: $($diff -join '; ')"; Item = [pscustomobject]@{ which = $mn.Which; flowId = "$($mn.Flow.Id)"; want = $mn.Want; old = $have }; Apply = {
+          param($t)
+          $aaObj = Get-LiveAA
+          $menu = if ($t.which -eq 'Business') { $aaObj.DefaultCallFlow.Menu } else { (Get-Flow $aaObj $t.flowId).Menu }
+          $menu.MenuOptions = @($t.want | ForEach-Object { New-OptionFromData $_ })
+          Save-AA $aaObj "$($t.which) menu keys"
+          $Manifest.Add([pscustomobject]@{ type = 'menu'; which = $t.which; flowId = $t.flowId; old = $t.old })
+        } })
+      }
+      if (@($Plan | Where-Object { $_.Area -eq 'MenuKeys' }).Count -and 'Greetings' -notin $Area) { Write-Log WARN 'Menu keys changed: also push the spoken menu prompt so callers hear the new options (-Area MenuKeys,Greetings).' }
+    }
+    # ---------------------------------------------------------------- names shown on transferred calls
+    if ('Names' -in $Area) {
+      # Only names set in the wizard's "Shown to callers as" are pushed, so a rename done by hand isn't undone.
+      $show = { param($item, $fallback) if ($item -and "$($item.displayName)".Trim()) { "$($item.displayName)".Trim() } else { '' } }
+      $accts = @(
+        @($(if ($Config.aa.enabled) { [pscustomobject]@{ Upn = $Config.aa.raUpn; Want = (& $show $Config.aa $Config.aa.name); AppId = 'ce933385-9390-45d1-9512-c8d228074e07' } })) +
+        @($Config.queues | ForEach-Object { [pscustomobject]@{ Upn = $_.raUpn; Want = (& $show $_ $_.name); AppId = '11cd3e2e-fccb-42ad-ad00-878b93575e07' } }) +
+        @($Config.queues | Where-Object { $_.alt -and $_.alt.enabled } | ForEach-Object { [pscustomobject]@{ Upn = $_.alt.raUpn; Want = (& $show $_ "$($_.name) router"); AppId = 'ce933385-9390-45d1-9512-c8d228074e07' } }) |
+        Where-Object { $_.Upn -and $_.Want })
+      foreach ($ac in $accts) {
+        $ra = Get-CsOnlineApplicationInstance -Identity $ac.Upn -ErrorAction SilentlyContinue
+        if (-not $ra) { Write-Log WARN "Names: $($ac.Upn) isn't in Teams"; continue }
+        if ("$($ra.DisplayName)" -eq $ac.Want) { Write-Log SKIP "Name for $($ac.Upn): already '$($ac.Want)'"; continue }
+        $Plan.Add([pscustomobject]@{ Area = 'Names'; Text = "Name shown to callers for $($ac.Upn): '$($ra.DisplayName)' -> '$($ac.Want)'"; Item = [pscustomobject]@{ ac = $ac; old = "$($ra.DisplayName)"; appId = "$(if ($ra.ApplicationId) { $ra.ApplicationId } else { $ac.AppId })" }; Apply = {
+          param($t)
+          Invoke-Checked -What "rename $($t.ac.Upn)" -Script { Set-CsOnlineApplicationInstance -Identity $t.ac.Upn -ApplicationId $t.appId -DisplayName $t.ac.Want | Out-Null }
+          $Manifest.Add([pscustomobject]@{ type = 'raName'; upn = $t.ac.Upn; appId = $t.appId; old = $t.old })
+        } })
+      }
+    }
+    # Own scope: the earlier areas' Apply blocks read their variables when they run, so nothing here may reuse those names.
+    & {
+    # ---------------------------------------------------------------- editors and supervisors (authorized users + voice applications policies)
+    if ('AuthorizedUsers' -in $Area) {
+      $editors = @($(if ($Config.manage) { $Config.manage.editors }) | Where-Object { $_ })
+      $sups = @($Config.users | Where-Object { $_.supervisor })
+      $mode = if ($Config.supervision -and $Config.supervision.mode) { "$($Config.supervision.mode)" } else { 'Off' }
+      $notify = if ($Config.supervision -and $Config.supervision.notify) { 'Agent' } else { 'Off' }
+      $supsFor = { param($qn) @($sups | Where-Object { -not @($_.supervises | Where-Object { $_ }).Count -or @($_.supervises) -contains $qn } | ForEach-Object { $_.upn }) }
+      $idOf = @{}; foreach ($u in @(@($editors) + @($sups | ForEach-Object { $_.upn }) | Select-Object -Unique)) { $idOf[$u] = Get-UserId $u }
+      $edPol = 'Org-PhoneEditors'; $supPol = 'Org-PhoneSupervisors'
+      $edFlags = [ordered]@{ AllowAutoAttendantBusinessHoursGreetingChange = $true; AllowAutoAttendantAfterHoursGreetingChange = $true; AllowAutoAttendantHolidayGreetingChange = $true
+        AllowAutoAttendantBusinessHoursChange = $true; AllowAutoAttendantHolidaysChange = $true
+        AllowCallQueueWelcomeGreetingChange = $true; AllowCallQueueTimeoutSharedVoicemailGreetingChange = $true; AllowCallQueueMembershipChange = $true; AllowCallQueueAgentOptChange = $true }
+      $supFlags = [ordered]@{}; foreach ($k in $edFlags.Keys) { $supFlags[$k] = $edFlags[$k] }
+      foreach ($k in 'AllowCallQueueOptOutChange', 'AllowCallQueuePresenceBasedRoutingChange', 'AllowCallQueueRoutingMethodChange') { $supFlags[$k] = $true }
+      foreach ($k in 'RealTimeQueueMetricsPermission', 'RealTimeAgentMetricsPermission', 'HistoricalQueueMetricsPermission', 'HistoricalAgentMetricsPermission') { $supFlags[$k] = 'AuthorizedOnly' }
+      $supFlags.CallQueueAgentMonitorMode = $mode; $supFlags.CallQueueAgentMonitorNotificationMode = $notify
+      $polWant = [ordered]@{}
+      if ($editors.Count) { $polWant[$edPol] = Select-KnownParams 'New-CsTeamsVoiceApplicationsPolicy' $edFlags }
+      if ($sups.Count) { $polWant[$supPol] = Select-KnownParams 'New-CsTeamsVoiceApplicationsPolicy' $supFlags }
+      # Policies: create, or bring settings in line.
+      $polWork = @(foreach ($pn in $polWant.Keys) {
+        $have = $null; try { $have = Get-CsTeamsVoiceApplicationsPolicy -Identity $pn -ErrorAction Stop } catch { }
+        if (-not $have) { [pscustomobject]@{ name = $pn; create = $true; set = $polWant[$pn]; old = $null; text = "create policy $pn" } }
+        else {
+          $diff = [ordered]@{}; $old = [ordered]@{}
+          foreach ($k in $polWant[$pn].Keys) { $hv = Get-Prop $have @($k); if ("$hv" -ne "$($polWant[$pn][$k])") { $diff[$k] = $polWant[$pn][$k]; $old[$k] = $hv } }
+          if ($diff.Count) { [pscustomobject]@{ name = $pn; create = $false; set = $diff; old = $old; text = "update policy $pn ($(@($diff.Keys) -join ', '))" } }
+        }
+      })
+      # Who gets which policy.
+      $grantWork = @(foreach ($u in $idOf.Keys) {
+        $want = if (@($sups | ForEach-Object { $_.upn }) -contains $u) { $supPol } else { $edPol }
+        $cur = "$((Get-CsOnlineUser -Identity $u -ErrorAction SilentlyContinue).TeamsVoiceApplicationsPolicy)"
+        if ($cur -ne $want) { [pscustomobject]@{ upn = $u; want = $want; old = $cur } }
+      })
+      # Authorized users per queue and on the main line.
+      $qWork = @(foreach ($q in $Config.queues) {
+        $cq = $queuesLive[$q.name]; if (-not $cq) { continue }
+        $qs = & $supsFor $q.name
+        $want = @(@($editors) + @($qs) | Select-Object -Unique | ForEach-Object { $idOf[$_] })
+        if ($want.Count -gt 15) { $Blockers.Add("Queue '$($q.name)' would have $($want.Count) editors and supervisors; Teams allows 15."); continue }
+        $have = @(@($cq.AuthorizedUsers) | Where-Object { $_ } | ForEach-Object { "$_" })
+        $conf = Get-Prop $cq @('ConferenceMode')
+        $fixConf = $qs.Count -and $mode -ne 'Off' -and $conf -eq $false
+        if ($qs.Count -and $mode -ne 'Off') {
+          if (-not $q.presence) { Write-Log WARN "Queue '$($q.name)': listening in needs presence-based routing on. Turn on 'Presence-based routing' on the Call queues step and push -Area Queues." }
+          $agents = @($q.agents -split '[,;\s]+' | Where-Object { $_ } | ForEach-Object { $_.ToLower() })
+          foreach ($s in $qs) { if ($agents -contains $s.ToLower()) { Write-Log WARN "$s is an agent in '$($q.name)'. To monitor it they must opt out of that queue (Teams > Settings > Calls > Call queues), or be removed as an agent." } }
+        }
+        $same = (-not @($want | Where-Object { $have -notcontains $_ }).Count) -and (-not @($have | Where-Object { $want -notcontains $_ }).Count)
+        if (-not $same -or $fixConf) { [pscustomobject]@{ id = "$($cq.Identity)"; name = $q.name; want = $want; old = $have; fixConf = [bool]$fixConf; who = @(@($editors) + @($qs) | Select-Object -Unique) } }
+      })
+      $aaProp = if ($aaLive -and $aaLive.PSObject.Properties.Name -contains 'AuthorizedUsers') { 'AuthorizedUsers' } else { 'AuthorizedUser' }
+      $aaHave = if ($aaLive) { @(@($aaLive.$aaProp) | Where-Object { $_ } | ForEach-Object { "$_" }) } else { @() }
+      $aaWant = @($editors | ForEach-Object { $idOf[$_] })
+      $aaChange = $aaLive -and ((@($aaWant | Where-Object { $aaHave -notcontains $_ }).Count) -or (@($aaHave | Where-Object { $aaWant -notcontains $_ }).Count))
+      # Teams Premium: supervisors only see the Queues app with it.
+      foreach ($s in $sups) {
+        $parts = @((Get-MgUserLicenseDetail -UserId $s.upn -ErrorAction SilentlyContinue).SkuPartNumber)
+        if (-not @($parts | Where-Object { $_ -in @('M365_TEAMS_PREMIUM', 'Microsoft_Teams_Premium') }).Count) { Write-Log WARN "$($s.upn) has no Teams Premium license yet. The settings still apply, but the Queues app (live numbers, listening in) only appears once Premium is assigned (allow up to 48 hours)." }
+      }
+      if (-not ($polWork.Count -or $grantWork.Count -or $qWork.Count -or $aaChange)) { Write-Log SKIP "Editors and supervisors: already set ($(if ($idOf.Count) { @($idOf.Keys) -join ', ' } else { 'nobody' }))" }
+      else {
+        $txt = @(@($polWork | ForEach-Object { $_.text }) + @($grantWork | ForEach-Object { "$($_.upn) -> $($_.want)" }) + @($qWork | ForEach-Object { "queue '$($_.name)': $(if ($_.who.Count) { $_.who -join ', ' } else { 'nobody' })$(if ($_.fixConf) { ' + conference mode on' })" }) + @($(if ($aaChange) { "main line: $(if ($editors.Count) { $editors -join ', ' } else { 'nobody' })" })))
+        $Plan.Add([pscustomobject]@{ Area = 'AuthorizedUsers'; Text = "Editors and supervisors: $($txt -join '; ')"; Item = [pscustomobject]@{ pol = $polWork; grants = $grantWork; queues = $qWork; aa = [bool]$aaChange; aaWant = $aaWant; aaHave = $aaHave; aaProp = $aaProp }; Apply = {
+          param($t)
+          $polDone = @(foreach ($p in $t.pol) {
+            $hp = @{ Identity = $p.name }; foreach ($k in $p.set.Keys) { $hp[$k] = $p.set[$k] }
+            if ($p.create) { Invoke-Checked -What "policy $($p.name)" -Script { New-CsTeamsVoiceApplicationsPolicy @hp | Out-Null } }
+            else { Invoke-Checked -What "policy $($p.name)" -Script { Set-CsTeamsVoiceApplicationsPolicy @hp | Out-Null } }
+            [pscustomobject]@{ name = $p.name; created = [bool]$p.create; old = $p.old }
+          })
+          foreach ($g in $t.grants) { Invoke-Checked -What "policy for $($g.upn)" -Script { Grant-CsTeamsVoiceApplicationsPolicy -Identity $g.upn -PolicyName $g.want } }
+          foreach ($q in $t.queues) {
+            $qp = @{ Identity = $q.id; AuthorizedUsers = @($q.want) }; if ($q.fixConf) { $qp.ConferenceMode = $true }
+            Invoke-Checked -What "authorized users on $($q.name)" -Script { Set-CsCallQueue @qp | Out-Null }
+          }
+          if ($t.aa) { $aaObj = Get-LiveAA; $aaObj.($t.aaProp) = @($t.aaWant); Save-AA $aaObj 'auto attendant authorized users' }
+          $Manifest.Add([pscustomobject]@{ type = 'authorized'; aaOld = $(if ($t.aa) { $t.aaHave } else { $null }); aaChanged = $t.aa; queues = @($t.queues | ForEach-Object { [pscustomobject]@{ id = $_.id; name = $_.name; old = $_.old } }); grants = @($t.grants | ForEach-Object { [pscustomobject]@{ upn = $_.upn; old = $_.old } }); policies = $polDone })
+        } })
+      }
+    }
+    # ---------------------------------------------------------------- shared call history
+    if ('CallHistory' -in $Area) {
+      $verb = if (Get-Command New-CsSharedCallHistoryTemplate -ErrorAction SilentlyContinue) { 'CsSharedCallHistoryTemplate' } elseif (Get-Command New-CsSharedCallQueueHistoryTemplate -ErrorAction SilentlyContinue) { 'CsSharedCallQueueHistoryTemplate' } else { '' }
+      $cqOk = Test-CmdParam 'Set-CsCallQueue' 'SharedCallQueueHistoryTemplateId'
+      $wantAny = @($Config.queues | Where-Object { $_.history -and (("$($_.history.missed)" -notin @('', 'None')) -or ("$($_.history.answered)" -notin @('', 'None'))) })
+      if ($wantAny.Count -and (-not $verb -or -not $cqOk)) {
+        $Blockers.Add("This MicrosoftTeams module can't set shared call history. Run: Update-Module MicrosoftTeams, close PowerShell, open a new window and try again. By hand instead: Teams admin center > Voice > Templates and resources > Templates > Shared call history > Add, then Voice > Call queues > (queue) > choose the template.")
+      } elseif ($wantAny.Count -or $verb) {
+        $templates = @(try { & "Get-$verb" -ErrorAction Stop } catch { @() })
+        $lbl = @{ None = 'nobody'; AuthorizedUsersOnly = 'supervisors'; AuthorizedUsersAndAgents = 'supervisors and agents' }
+        foreach ($q in $Config.queues) {
+          $cq = $queuesLive[$q.name]; if (-not $cq) { continue }
+          $m = if ($q.history -and "$($q.history.missed)") { "$($q.history.missed)" } else { 'None' }
+          $a = if ($q.history -and "$($q.history.answered)") { "$($q.history.answered)" } else { 'None' }
+          $haveId = "$(Get-Prop $cq @('SharedCallQueueHistoryTemplateId'))"
+          if ($m -eq 'None' -and $a -eq 'None') {
+            if ($haveId) { Write-Log WARN "Queue '$($q.name)' has shared call history on in Teams but off in the wizard. The script doesn't turn it off; remove the template on the queue in Teams admin center if you mean to." } else { Write-Log SKIP "Queue '$($q.name)': no shared call history" }
+            continue
+          }
+          if (Get-Prop $cq @('ChannelId')) { Write-Log WARN "Queue '$($q.name)' takes its agents from a Teams channel; shared call history isn't available for those queues."; continue }
+          $code = @{ None = 'Off'; AuthorizedUsersOnly = 'Sup'; AuthorizedUsersAndAgents = 'All' }
+          $tName = "Org history missed-$($code[$m]) answered-$($code[$a])"
+          $tpl = $templates | Where-Object { "$($_.Name)" -eq $tName } | Select-Object -First 1
+          $conf = Get-Prop $cq @('ConferenceMode')
+          if ($tpl -and $haveId -eq "$($tpl.Id)" -and $conf -ne $false) { Write-Log SKIP "Queue '$($q.name)': shared call history already set ($tName)"; continue }
+          $Plan.Add([pscustomobject]@{ Area = 'CallHistory'; Text = "Queue '$($q.name)': shared call history (missed calls and voicemails: $($lbl[$m]); answered and outbound: $($lbl[$a]))$(if ($conf -eq $false) { ' + conference mode on' })"; Item = [pscustomobject]@{ id = "$($cq.Identity)"; name = $q.name; tName = $tName; m = $m; a = $a; verb = $verb; old = $haveId; fixConf = ($conf -eq $false) }; Apply = {
+            param($t)
+            $tpl = @(try { & "Get-$($t.verb)" -ErrorAction Stop } catch { @() }) | Where-Object { "$($_.Name)" -eq $t.tName } | Select-Object -First 1
+            $created = $false
+            if (-not $tpl) {
+              $tp = @{ Name = $t.tName; Description = 'Created by the Teams Phone Build Wizard'; IncomingMissedCalls = $t.m; AnsweredAndOutboundCalls = $t.a }
+              $tpl = Invoke-Checked -What "history template $($t.tName)" -Script { & "New-$($t.verb)" @tp }
+              if (-not $tpl -or -not "$($tpl.Id)") { $tpl = @(& "Get-$($t.verb)") | Where-Object { "$($_.Name)" -eq $t.tName } | Select-Object -First 1 }
+              if (-not $tpl) { throw "Template $($t.tName) was not created." }
+              $created = $true
+            }
+            $qp = @{ Identity = $t.id; SharedCallQueueHistoryTemplateId = "$($tpl.Id)" }; if ($t.fixConf) { $qp.ConferenceMode = $true }
+            Invoke-Checked -What "shared call history on $($t.name)" -Script { Set-CsCallQueue @qp | Out-Null }
+            $Manifest.Add([pscustomobject]@{ type = 'history'; id = $t.id; name = $t.name; old = $t.old; templateId = "$($tpl.Id)"; createdTemplate = $created; verb = $t.verb })
+          } })
+        }
+      }
+    }
+    # ---------------------------------------------------------------- agents call back as the queue's number
+    if ('CallbackNumbers' -in $Area) {
+      foreach ($q in $Config.queues) {
+        $cq = $queuesLive[$q.name]; if (-not $cq) { continue }
+        $have = @(@(Get-Prop $cq @('OboResourceAccountIds')) | Where-Object { $_ } | ForEach-Object { "$_" })
+        $ra = Get-CsOnlineApplicationInstance -Identity $q.raUpn -ErrorAction SilentlyContinue
+        $raId = if ($ra) { "$($ra.ObjectId)" } else { '' }
+        $want = [bool]$q.callbackAs
+        if (-not $raId) { if ($want) { $Blockers.Add("Queue '$($q.name)': resource account $($q.raUpn) isn't in Teams yet. Run the build first.") }; continue }
+        if ($want -eq ($have -contains $raId)) { Write-Log SKIP "Queue '$($q.name)': call back as the queue number already $(if ($want) { 'on' } else { 'off' })"; continue }
+        $num = "$($ra.PhoneNumber)" -replace '^tel:', ''
+        if ($want) {
+          if (-not $num) { $Blockers.Add("Queue '$($q.name)' has no phone number, so agents can't call out as it. Give it a direct number on the Call queues step and run .\Build-TeamsPhone.ps1 -Only Queues -Execute."); continue }
+          if ($Config.tenant.pstn -eq 'CallingPlan') {
+            $parts = @((Get-MgUserLicenseDetail -UserId $q.raUpn -ErrorAction SilentlyContinue).SkuPartNumber)
+            $payg = "$($Config.tenant.raPaygSku)"
+            if (-not $payg -or $parts -notcontains $payg) { $Blockers.Add("Queue '$($q.name)': its resource account needs the pay-as-you-go Calling Plan license ($(if ($payg) { $payg } else { 'set its code on the Tenant step' })) before agents can call out as $num. Run .\Build-TeamsPhone.ps1 -Only Queues -Execute (it adds the license), then run this again."); continue }
+          }
+        }
+        $new = if ($want) { @($have + $raId | Select-Object -Unique) } else { @($have | Where-Object { $_ -ne $raId }) }
+        $Plan.Add([pscustomobject]@{ Area = 'CallbackNumbers'; Text = "Queue '$($q.name)': agents $(if ($want) { "can call out as $num" } else { "stop calling out as $num" })"; Item = [pscustomobject]@{ id = "$($cq.Identity)"; name = $q.name; new = $new; old = $have }; Apply = {
+          param($t)
+          Invoke-Checked -What "call-out number on $($t.name)" -Script { Set-CsCallQueue -Identity $t.id -OboResourceAccountIds @($t.new) | Out-Null }
+          $Manifest.Add([pscustomobject]@{ type = 'obo'; id = $t.id; name = $t.name; old = $t.old })
+        } })
+      }
+    }
+    # ---------------------------------------------------------------- 911 alerts (security desk notification)
+    if ('EmergencyAlerts' -in $Area -and $Config.e911Alerts -and $Config.e911Alerts.enabled) {
+      $ea = $Config.e911Alerts; $pn = 'Org-911-Alerts'
+      $to = @("$($ea.notify)" -split '[,;\s]+' | Where-Object { $_ })
+      if (-not $to.Count -or $to.Count -gt 10) { $Blockers.Add('911 alerts need 1 to 10 people or group emails to notify (Addresses step).') }
+      else {
+        $want = [ordered]@{ NotificationGroup = ($to -join ';'); NotificationMode = $(if ("$($ea.mode)") { "$($ea.mode)" } else { 'NotificationOnly' }) }
+        if ("$($ea.dialOut)" -and $want.NotificationMode -ne 'NotificationOnly') { $want.NotificationDialOutNumber = "$($ea.dialOut)" }
+        $have = $null; try { $have = Get-CsTeamsEmergencyCallingPolicy -Identity $pn -ErrorAction Stop } catch { }
+        $diff = [ordered]@{}; $old = [ordered]@{}
+        if ($have) { foreach ($k in $want.Keys) { $hv = Get-Prop $have @($k); if ("$hv" -ne "$($want[$k])") { $diff[$k] = $want[$k]; $old[$k] = $hv } } }
+        $grants = @(foreach ($u in @($Config.users | ForEach-Object { $_.upn } | Where-Object { $_ })) {
+          $cur = "$((Get-CsOnlineUser -Identity $u -ErrorAction SilentlyContinue).TeamsEmergencyCallingPolicy)"
+          if ($cur -ne $pn) { [pscustomobject]@{ upn = $u; old = $cur } }
+        })
+        if ($have -and -not $diff.Count -and -not $grants.Count) { Write-Log SKIP "911 alerts: already notify $($to -join ', ')" }
+        else {
+          $Plan.Add([pscustomobject]@{ Area = 'EmergencyAlerts'; Text = "911 alerts to $($to -join ', ') ($($want.NotificationMode))$(if ($grants.Count) { " for $($grants.Count) people" })"; Item = [pscustomobject]@{ create = -not $have; set = $(if ($have) { $diff } else { $want }); old = $old; grants = $grants; pn = $pn }; Apply = {
+            param($t)
+            $hp = @{ Identity = $t.pn }; foreach ($k in $t.set.Keys) { $hp[$k] = $t.set[$k] }
+            if ($t.create) { $hp.Description = 'Teams chat alert when someone dials 911 (Teams Phone Build Wizard)'; Invoke-Checked -What 'emergency calling policy' -Script { New-CsTeamsEmergencyCallingPolicy @hp | Out-Null } }
+            elseif ($t.set.Count) { Invoke-Checked -What 'emergency calling policy' -Script { Set-CsTeamsEmergencyCallingPolicy @hp | Out-Null } }
+            foreach ($g in $t.grants) { Invoke-Checked -What "911 alerts for $($g.upn)" -Script { Grant-CsTeamsEmergencyCallingPolicy -Identity $g.upn -PolicyName $t.pn } }
+            $Manifest.Add([pscustomobject]@{ type = 'e911alerts'; name = $t.pn; created = [bool]$t.create; old = $t.old; grants = $t.grants })
+          } })
+        }
+      }
+    }
+    }
+  }
+
+  # ---------------------------------------------------------------- confirm and apply
+  Write-Host ''
+  Write-Host "==== $($Plan.Count) change(s) ====" -ForegroundColor White
+  $Plan | ForEach-Object { Write-Log PLAN $_.Text }
+  if ($Blockers.Count) { $Blockers | ForEach-Object { Write-Log FAIL $_ }; throw "Fix the $($Blockers.Count) problem(s) above first. Nothing was changed." }
+  if (-not $Plan.Count) { Write-Log OK 'Live setup already matches. Nothing to change.'; return }
+  if (-not $Execute) { Write-Log INFO 'Dry run complete. Run again with -Execute to apply.'; return }
+  if ((Read-Host 'Type EXACTLY: I CONFIRM CHANGE') -cne 'I CONFIRM CHANGE') { throw 'Confirmation phrase not entered. Nothing was changed.' }
+  foreach ($c in $Plan) {
+    try { & $c.Apply $c.Item; Write-Log OK $c.Text } catch { Write-Log FAIL "$($c.Text) :: $($_.Exception.Message)"; $failed++ }
+  }
+  Write-Log INFO 'Changes can take a few minutes to reach callers. Call the main line to check.'
+}
+catch {
+  Write-Log FAIL $_.Exception.Message
+  $exitCode = 1
+}
+finally {
+  ConvertTo-Json -InputObject @($Manifest) -Depth 8 | Set-Content (Join-Path $SnapDir 'manifest.json') -Encoding utf8
+  if ($failed) { $exitCode = 1 }
+  Write-Host ''
+  if ($Execute -and $Manifest.Count) { Write-Host "Undo this run: .\Update-TeamsPhone.ps1 -Undo $RunId   (dry run first, then add -Execute)" -ForegroundColor Yellow }
+  Write-Host "Log: $(Join-Path $LogDir "$RunId.log")"
+  Stop-Transcript | Out-Null
+}
+exit $exitCode

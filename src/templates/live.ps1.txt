@@ -1,0 +1,185 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+  Read-only: reads the live Teams Phone setup for __ORG__ (main line and call queues) into a file
+  the wizard can compare with its plan.
+.DESCRIPTION
+  Generated __GENERATED__ by the Teams Phone Build Wizard (Manage step).
+  Use it when someone may have changed things in Teams admin center, so the wizard doesn't undo them
+  on the next push. It only calls Get-* cmdlets. Nothing in the tenant is changed.
+  Output: live-setup-<date>.json. Load it on the wizard's Manage step > Compare with live.
+.EXAMPLE
+  .\Get-LiveSetup.ps1
+#>
+[CmdletBinding()]
+param(
+  [string]$OutFile,
+  [ValidatePattern('^$|^[0-9a-fA-F-]{36}$')][string]$TenantId = '',
+  [switch]$SkipConnect
+)
+
+Set-StrictMode -Version 1.0
+$ErrorActionPreference = 'Stop'
+if ($PSDefaultParameterValues.ContainsKey('*:ErrorAction')) { $PSDefaultParameterValues.Remove('*:ErrorAction') }
+
+$RunId  = 'LIV-{0:yyyyMMdd-HHmmss-fff}' -f (Get-Date)
+$Root   = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+$LogDir = Join-Path $Root 'logs'
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+Start-Transcript -Path (Join-Path $LogDir "$RunId.log") | Out-Null
+
+$Config = @'
+__CONFIG_JSON__
+'@ | ConvertFrom-Json
+$Inv = [System.Globalization.CultureInfo]::InvariantCulture
+
+function Write-Log {
+  param([string]$Level, [string]$Message)
+  $color = @{ INFO='Gray'; OK='Green'; WARN='Yellow'; FAIL='Red' }[$Level]
+  Write-Host ('[{0}] [{1}] [{2,-4}] {3}' -f (Get-Date -Format 'HH:mm:ss'), $RunId, $Level, $Message) -ForegroundColor $color
+}
+function Get-Prop { param($Obj, [string[]]$Names) foreach ($n in $Names) { if ($Obj -and $Obj.PSObject.Properties.Name -contains $n) { return $Obj.$n } }; return $null }
+$upnCache = @{}
+function Get-Upn { param([string]$Id) if (-not $Id) { return '' }; if (-not $upnCache.ContainsKey($Id)) { $u = Get-MgUser -UserId $Id -Property userPrincipalName -ErrorAction SilentlyContinue; $upnCache[$Id] = if ($u) { "$($u.UserPrincipalName)" } else { $Id } }; $upnCache[$Id] }
+function Get-GroupMail { param([string]$Id) $g = Get-MgGroup -GroupId $Id -Property mail -ErrorAction SilentlyContinue; if ($g -and $g.Mail) { "$($g.Mail)" } else { $Id } }
+function Get-PromptText { param($Prompts) $p = @($Prompts) | Select-Object -First 1; if (-not $p) { return '' }; if ("$($p.ActiveType)" -eq 'AudioFile') { return "(recording $((Get-Prop $p.AudioFilePrompt @('FileName','Id'))))" }; "$($p.TextToSpeechPrompt)" }
+function Get-Schedule { param([string]$Id) if ($Id) { Get-CsOnlineSchedule -Id $Id -ErrorAction SilentlyContinue } }
+function To-HHmm { param($V) if ($null -eq $V) { return '' }; if ($V -is [timespan]) { return $V.ToString('hh\:mm') }; if ($V -is [datetime]) { return $V.ToString('HH:mm') }; $s = "$V"; if ($s -match '^(\d{1,2}):(\d{2})') { return ('{0:00}:{1}' -f [int]$Matches[1], $Matches[2]) }; $s }
+
+# Resource account object ID -> queue name, so menu keys read as "queue Sales".
+$raToQueue = @{}
+foreach ($q in $Config.queues) {
+  foreach ($u in @($q.raUpn, $(if ($q.alt -and $q.alt.enabled) { $q.alt.raUpn }))) {
+    if (-not $u) { continue }
+    $ra = Get-CsOnlineApplicationInstance -Identity $u -ErrorAction SilentlyContinue
+    if ($ra) { $raToQueue["$($ra.ObjectId)".ToLower()] = $q.name }
+  }
+}
+function Get-TargetPlan {
+  # A live menu option or call target, in the wizard's terms.
+  param($Action, $Target)
+  if ("$Action" -eq 'DisconnectCall') { return [ordered]@{ targetType = 'Disconnect'; target = '' } }
+  $type = "$(Get-Prop $Target @('Type'))"; $id = "$(Get-Prop $Target @('Id'))"
+  switch ($type) {
+    'User'                { return [ordered]@{ targetType = 'User'; target = (Get-Upn $id) } }
+    'SharedVoicemail'     { return [ordered]@{ targetType = 'Voicemail'; target = (Get-GroupMail $id) } }
+    'ExternalPstn'        { return [ordered]@{ targetType = 'External'; target = ($id -replace '^tel:', '') } }
+    'ApplicationEndpoint' { $qn = $raToQueue[$id.ToLower()]; return [ordered]@{ targetType = $(if ($qn) { 'Queue' } else { 'Other' }); target = $(if ($qn) { $qn } else { $id }) } }
+    default               { return [ordered]@{ targetType = 'Other'; target = "$Action $type $id".Trim() } }
+  }
+}
+function Get-MenuPlan {
+  param($Menu)
+  @(foreach ($o in @(Get-Prop $Menu @('MenuOptions'))) {
+    if (-not $o) { continue }
+    $t = Get-TargetPlan (Get-Prop $o @('Action')) (Get-Prop $o @('CallTarget'))
+    [ordered]@{ key = ("$(Get-Prop $o @('DtmfResponse'))" -replace '^Tone', ''); targetType = $t.targetType; target = $t.target }
+  })
+}
+
+$exitCode = 0
+try {
+  Write-Log INFO "Live setup read $RunId (read-only)"
+  if (-not $SkipConnect) {
+    $tid = @{}; if ($TenantId) { $tid.TenantId = $TenantId }
+    Connect-MicrosoftTeams @tid | Out-Null
+    Connect-MgGraph -Scopes 'User.Read.All', 'Group.Read.All' -NoWelcome @tid
+  }
+  $csTenant = Get-CsTenant -ErrorAction SilentlyContinue; $mgCtx = Get-MgContext
+  if ($csTenant -and $mgCtx -and "$($csTenant.TenantId)" -ne "$($mgCtx.TenantId)") { throw "Teams and Microsoft Graph are signed in to different tenants. Run Disconnect-MgGraph and Disconnect-MicrosoftTeams, then try again with -TenantId." }
+
+  # ---------------------------------------------------------------- main line
+  $aaOut = $null
+  if ($Config.aa.enabled) {
+    $a = Get-CsAutoAttendant -NameFilter $Config.aa.name -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $Config.aa.name } | Select-Object -First 1
+    if (-not $a) { Write-Log WARN "Auto attendant '$($Config.aa.name)' isn't in Teams." }
+    else {
+      $a = Get-CsAutoAttendant -Identity $a.Identity
+      $assocs = @(Get-Prop $a @('CallHandlingAssociations'))
+      $flows = @(Get-Prop $a @('CallFlows'))
+      $flowById = { param($id) $flows | Where-Object { "$($_.Id)" -eq "$id" } | Select-Object -First 1 }
+      $afterAs = $assocs | Where-Object { "$($_.Type)" -eq 'AfterHours' } | Select-Object -First 1
+      $afterFlow = if ($afterAs) { & $flowById $afterAs.CallFlowId }
+      $holAs = $null; $holSched = $null
+      foreach ($h in @($assocs | Where-Object { "$($_.Type)" -eq 'Holiday' })) { $s = Get-Schedule "$($h.ScheduleId)"; if ($s -and "$($s.Name)" -notlike "$($Config.aa.name) closed*") { $holAs = $h; $holSched = $s; break } }
+      $holFlow = if ($holAs) { & $flowById $holAs.CallFlowId }
+
+      # Hours: the after-hours schedule is the complement of business hours when the wizard built it.
+      $hours = [ordered]@{ readable = $false; complement = $null; perDay = [ordered]@{} }
+      if ($afterAs) {
+        $hs = Get-Schedule "$($afterAs.ScheduleId)"
+        $w = Get-Prop $hs @('WeeklyRecurrentSchedule')
+        if ($w) {
+          $hours.readable = $true
+          $hours.complement = [bool](Get-Prop $w @('ComplementEnabled', 'Complement'))
+          foreach ($d in 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday') {
+            $hours.perDay[$d] = @(@(Get-Prop $w @("$($d)Hours")) | Where-Object { $_ } | ForEach-Object { [ordered]@{ start = (To-HHmm (Get-Prop $_ @('Start'))); end = (To-HHmm (Get-Prop $_ @('End'))) } })
+          }
+        }
+      }
+      $holidays = @()
+      if ($holSched) {
+        $holidays = @(@(Get-Prop (Get-Prop $holSched @('FixedSchedule')) @('DateTimeRanges')) | ForEach-Object {
+          $s = Get-Prop $_ @('Start')
+          if ($s -is [datetime]) { $s.ToString('yyyy-MM-dd') } else { try { ([datetime]::ParseExact("$s".Split(' ')[0], 'd/M/yyyy', $Inv)).ToString('yyyy-MM-dd') } catch { "$s" } }
+        } | Sort-Object -Unique)
+      }
+      $afterOpts = @(if ($afterFlow) { Get-MenuPlan $afterFlow.Menu })
+      $af0 = if ($afterOpts.Count) { $afterOpts[0] } else { $null }
+      $single = $afterOpts.Count -eq 1 -and "$($af0.key)" -eq 'Automatic'
+      $ra = Get-CsOnlineApplicationInstance -Identity $Config.aa.raUpn -ErrorAction SilentlyContinue
+      $auth = @(@(Get-Prop $a @('AuthorizedUsers', 'AuthorizedUser')) | Where-Object { $_ } | ForEach-Object { Get-Upn "$_" })
+      $aaOut = [ordered]@{
+        name            = $a.Name
+        displayName     = "$(if ($ra) { $ra.DisplayName })"
+        greeting        = Get-PromptText $a.DefaultCallFlow.Greetings
+        menuPrompt      = Get-PromptText $a.DefaultCallFlow.Menu.Prompts
+        options         = @(Get-MenuPlan $a.DefaultCallFlow.Menu)
+        afterGreeting   = $(if ($afterFlow) { Get-PromptText $afterFlow.Greetings } else { '' })
+        afterMode       = $(if ($single) { 'action' } else { 'menu' })
+        afterAction     = $(if ($single) { $af0.targetType } else { '' })
+        afterTarget     = $(if ($single) { $af0.target } else { '' })
+        afterOptions    = $(if ($single) { @() } else { @($afterOpts) })
+        afterMenuPrompt = $(if ($afterFlow) { Get-PromptText $afterFlow.Menu.Prompts } else { '' })
+        holidayGreeting = $(if ($holFlow) { Get-PromptText $holFlow.Greetings } else { '' })
+        holidays        = @($holidays)
+        hours           = $hours
+        closedNow       = [bool](@($assocs | Where-Object { "$($_.Type)" -eq 'Holiday' } | Where-Object { $s = Get-Schedule "$($_.ScheduleId)"; $s -and "$($s.Name)" -like "$($Config.aa.name) closed*" }).Count)
+        editors         = @($auth)
+      }
+      Write-Log OK "Main line '$($a.Name)': $(@($aaOut.options).Count) menu keys, $(@($holidays).Count) holidays"
+    }
+  }
+
+  # ---------------------------------------------------------------- call queues
+  $qOut = @(foreach ($q in $Config.queues) {
+    $cq = Get-CsCallQueue -NameFilter $q.name -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $q.name } | Select-Object -First 1
+    if (-not $cq) { Write-Log WARN "Queue '$($q.name)' isn't in Teams."; continue }
+    $ids = @(@(Get-Prop $cq @('Users')) + @(@(Get-Prop $cq @('Agents')) | ForEach-Object { Get-Prop $_ @('ObjectId') }) | Where-Object { $_ } | ForEach-Object { "$_" } | Select-Object -Unique)
+    $tAction = "$($cq.TimeoutAction)"; $tTarget = Get-Prop $cq @('TimeoutActionTarget'); $tId = "$(if (Get-Prop $tTarget @('Id')) { Get-Prop $tTarget @('Id') } else { $tTarget })"
+    $plan = switch ($tAction) {
+      'SharedVoicemail' { [ordered]@{ action = 'Voicemail'; target = (Get-GroupMail $tId) } }
+      'Forward'         { if ($tId -like 'tel:*') { [ordered]@{ action = 'External'; target = ($tId -replace '^tel:', '') } } else { [ordered]@{ action = 'User'; target = (Get-Upn $tId) } } }
+      default           { [ordered]@{ action = 'Disconnect'; target = '' } }
+    }
+    $ra = Get-CsOnlineApplicationInstance -Identity $q.raUpn -ErrorAction SilentlyContinue
+    Write-Log OK "Queue '$($q.name)': $($ids.Count) agents"
+    [ordered]@{
+      name = $q.name; displayName = "$(if ($ra) { $ra.DisplayName })"
+      agents = @($ids | ForEach-Object { Get-Upn $_ }); timeout = [int]$cq.TimeoutThreshold
+      timeoutAction = $plan.action; timeoutTarget = $plan.target
+      routing = "$($cq.RoutingMethod)"; presence = [bool]$cq.PresenceBasedRouting
+      editors = @(@(Get-Prop $cq @('AuthorizedUsers')) | Where-Object { $_ } | ForEach-Object { Get-Upn "$_" })
+    }
+  })
+
+  $result = [ordered]@{ kind = 'teams-live-setup'; version = 1; runId = $RunId; collectedAt = (Get-Date).ToUniversalTime().ToString('o'); tenantId = "$(if ($mgCtx) { $mgCtx.TenantId })"; aa = $aaOut; queues = @($qOut) }
+  if (-not $OutFile) { $OutFile = Join-Path $Root ("live-setup-{0:yyyyMMdd-HHmm}.json" -f (Get-Date)) }
+  ConvertTo-Json -InputObject $result -Depth 10 | Set-Content -Path $OutFile -Encoding utf8
+  Write-Host ''
+  Write-Host "Saved: $OutFile" -ForegroundColor White
+  Write-Host "Load it on the wizard's Manage step > Compare with live."
+}
+catch { Write-Log FAIL $_.Exception.Message; $exitCode = 1 }
+finally { Stop-Transcript | Out-Null }
+exit $exitCode

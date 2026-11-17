@@ -1,0 +1,214 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+  Moves __ORG__ from the pilot numbers to the real (ported) numbers, one owner at a time.
+.DESCRIPTION
+  Generated __GENERATED__ by the Teams Phone Build Wizard.
+  Reads pilot-numbers.json (written by Get-PilotNumbers.ps1). For each person or resource account
+  it removes the pilot number and assigns the real number, then checks it. Queues, auto attendants,
+  caller ID and Shared Calling follow automatically because they point at accounts, not numbers.
+  Default is a DRY RUN. A real number that hasn't finished porting is skipped, so you can run this
+  again as ports complete. If assigning the real number fails, the pilot number is put back.
+  Undo a run with: .\Rollback-TeamsPhone.ps1 -RunId SWP-...
+  It never releases the pilot numbers; it prints the command for you to run once you're happy.
+.EXAMPLE
+  .\Switch-ToPortedNumbers.ps1                                   # dry run: what would move
+.EXAMPLE
+  .\Switch-ToPortedNumbers.ps1 -Execute -Only +14035551234       # canary: one number first
+.EXAMPLE
+  .\Switch-ToPortedNumbers.ps1 -Execute                          # everything that has ported
+#>
+[CmdletBinding()]
+param(
+  [switch]$Execute,
+  [ValidatePattern('^\+\d{8,15}$')][string[]]$Only,
+  [ValidatePattern('^$|^[0-9a-fA-F-]{36}$')][string]$TenantId = '',
+  [switch]$SkipConnect,
+  [switch]$AllowOlderKit
+)
+
+Set-StrictMode -Version 1.0
+$ErrorActionPreference = 'Stop'
+
+$RunId   = 'SWP-{0:yyyyMMdd-HHmmss-fff}' -f (Get-Date)
+$Root    = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+$LogDir  = Join-Path $Root 'logs'
+$SnapDir = Join-Path (Join-Path $Root 'snapshots') $RunId
+$MapFile = Join-Path $Root 'pilot-numbers.json'
+New-Item -ItemType Directory -Force -Path $LogDir, $SnapDir | Out-Null
+Start-Transcript -Path (Join-Path $LogDir "$RunId.log") | Out-Null
+
+$Config = @'
+__CONFIG_JSON__
+'@ | ConvertFrom-Json
+
+$Manifest = [System.Collections.Generic.List[object]]::new()
+$Results  = [System.Collections.Generic.List[object]]::new()
+
+# Kit fingerprint: catches running a script from an older download next to a newer one.
+$KitStamp = [pscustomobject]@{ fingerprint = '__FINGERPRINT__'; generated = '__GENERATED_ISO__'; script = "$(Split-Path -Leaf $PSCommandPath)" }
+$KitProblem = ''
+$KitAge = 0
+try {
+  $kitFile = Join-Path $Root 'kit-info.json'
+  $gen = [datetime]::Parse($KitStamp.generated, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+  $KitAge = [int]((Get-Date).ToUniversalTime() - $gen.ToUniversalTime()).TotalDays
+  $newer = $true
+  if (Test-Path $kitFile) {
+    $seen = Get-Content $kitFile -Raw | ConvertFrom-Json
+    $seenGen = [datetime]::Parse("$($seen.generated)", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+    if ("$($seen.fingerprint)" -ne $KitStamp.fingerprint -and $seenGen -gt $gen) {
+      $newer = $false
+      $KitProblem = "This script came from an older download ($($gen.ToLocalTime().ToString('yyyy-MM-dd HH:mm')), settings $($KitStamp.fingerprint)) than one already used in this folder ($($seenGen.ToLocalTime().ToString('yyyy-MM-dd HH:mm')), settings $($seen.fingerprint)). Download the kit again so every script has the same settings, or add -AllowOlderKit if you really mean to run this copy."
+    } elseif ($seenGen -gt $gen) { $newer = $false }
+  }
+  if ($newer) { ConvertTo-Json -InputObject $KitStamp | Set-Content -Path $kitFile -Encoding utf8 }
+} catch { }
+
+function Write-Log {
+  param([string]$Level, [string]$Message)
+  $color = @{ INFO='Gray'; OK='Green'; SKIP='DarkGray'; PLAN='Cyan'; WARN='Yellow'; FAIL='Red' }[$Level]
+  Write-Host ('[{0}] [{1}] [{2,-4}] {3}' -f (Get-Date -Format 'HH:mm:ss'), $RunId, $Level, $Message) -ForegroundColor $color
+}
+function Invoke-WithRetry {
+  param([scriptblock]$Script, [string]$What = 'operation', [int]$Max = 5, [int]$BaseSeconds = 5)
+  for ($i = 1; $i -le $Max; $i++) {
+    try { return & $Script } catch {
+      if ($i -eq $Max) { throw }
+      $delay = [math]::Min(60, $BaseSeconds * [math]::Pow(2, $i - 1)) + (Get-Random -Minimum 0 -Maximum 4)
+      Write-Log WARN "$What failed (attempt $i of $Max): $($_.Exception.Message). Retrying in $delay s"
+      Start-Sleep -Seconds $delay
+    }
+  }
+}
+# The number an owner holds right now ('' if none).
+function Get-OwnerNumber {
+  param($Entry)
+  if ($Entry.kind -eq 'user') { $o = Get-CsOnlineUser -Identity $Entry.owner -ErrorAction SilentlyContinue; if ($o) { return ((("$($o.LineUri)") -replace '^tel:', '') -replace ';ext=.*$', '') } }
+  else { $o = Get-CsOnlineApplicationInstance -Identity $Entry.owner -ErrorAction SilentlyContinue; if ($o) { return (("$($o.PhoneNumber)") -replace '^tel:', '') } }
+  return ''
+}
+function Get-OwnerId {
+  param($Entry)
+  if ($Entry.kind -eq 'user') { $o = Get-CsOnlineUser -Identity $Entry.owner -ErrorAction SilentlyContinue; if ($o) { return "$($o.Identity)" } }
+  else { $o = Get-CsOnlineApplicationInstance -Identity $Entry.owner -ErrorAction SilentlyContinue; if ($o) { return "$($o.ObjectId)" } }
+  return ''
+}
+
+$exitCode = 0
+try {
+  Write-Log INFO "Run $RunId for $($Config.tenant.orgName). Mode: $(if ($Execute) { 'EXECUTE' } else { 'DRY RUN (no changes)' })"
+  if ($KitProblem) { if ($Execute -and -not $AllowOlderKit) { throw $KitProblem } else { Write-Log WARN $KitProblem } }
+  elseif ($KitAge -gt 30) { Write-Log WARN "This script was generated $KitAge days ago (settings $($KitStamp.fingerprint)). If the wizard has changed since, download it again." }
+  else { Write-Log INFO "Settings fingerprint $($KitStamp.fingerprint)" }
+  if (-not (Test-Path $MapFile)) { throw "pilot-numbers.json not found next to this script. Copy it from the folder you ran Get-PilotNumbers.ps1 in." }
+  $map = Get-Content $MapFile -Raw | ConvertFrom-Json
+  $entries = @($map.numbers | ForEach-Object { $_ })
+  if ($Only) {
+    $unknown = @($Only | Where-Object { $o = $_; -not ($entries | Where-Object { $_.real -eq $o -or $_.pilot -eq $o }) })
+    if ($unknown.Count) { throw "Not in pilot-numbers.json: $($unknown -join ', ')" }
+    $entries = @($entries | Where-Object { $Only -contains $_.real -or $Only -contains $_.pilot })
+  }
+
+  if (-not $SkipConnect) {
+    $tid = @{}; if ($TenantId) { $tid.TenantId = $TenantId }
+    Connect-MicrosoftTeams @tid | Out-Null
+  }
+  $csTenant = Get-CsTenant
+  if ($TenantId -and "$($csTenant.TenantId)" -ne $TenantId) { throw "Teams is signed in to $($csTenant.DisplayName) ($($csTenant.TenantId)), not $TenantId." }
+  if ($map.tenantId -and "$($map.tenantId)" -ne "$($csTenant.TenantId)") { throw "pilot-numbers.json is for tenant $($map.tenantId), but Teams is signed in to $($csTenant.TenantId)." }
+  Write-Log INFO "Tenant $($csTenant.DisplayName) ($($csTenant.TenantId))"
+
+  # Emergency locations, for people (and the shared main line).
+  $locIds = @{}
+  if ($Config.tenant.pstn -ne 'DirectRouting') { Get-CsOnlineLisCivicAddress -ErrorAction SilentlyContinue | ForEach-Object { $locIds["$($_.Description)"] = "$($_.DefaultLocationId)" } }
+  $firstLoc = @($Config.locations)[0]
+
+  # 1. Pre-flight: what can move now -------------------------------------
+  $moves = [System.Collections.Generic.List[object]]::new()
+  $snap = [System.Collections.Generic.List[object]]::new()
+  $waiting = 0
+  foreach ($e in $entries) {
+    $cur = Get-OwnerNumber $e
+    $snap.Add([pscustomobject]@{ owner=$e.owner; kind=$e.kind; current=$cur; real=$e.real; pilot=$e.pilot })
+    if ($cur -eq $e.real) { Write-Log SKIP "$($e.label): already on $($e.real)"; $Results.Add([pscustomobject]@{ Step=$e.label; Status='Skipped' }); continue }
+    $real = Get-CsPhoneNumberAssignment -TelephoneNumber $e.real -ErrorAction SilentlyContinue
+    if (-not $real) { Write-Log SKIP "$($e.label): $($e.real) hasn't ported yet; staying on $($e.pilot)"; $waiting++; continue }
+    $need = if ($e.kind -eq 'user') { 'UserAssignment' } else { 'VoiceApplicationAssignment' }
+    $caps = @($real.Capability | ForEach-Object { "$_" })
+    if ($caps.Count -and $caps -notcontains $need) { Write-Log FAIL "$($e.label): $($e.real) arrived as the wrong type ($($caps -join ', ')); it needs $need. Ask Microsoft (Teams admin center > Voice > Phone numbers > Change usage) before swapping."; $exitCode = 1; continue }
+    if ($real.AssignedPstnTargetId) {
+      $ownerId = Get-OwnerId $e
+      if ("$($real.AssignedPstnTargetId)" -ne $ownerId) { Write-Log FAIL "$($e.label): $($e.real) is already assigned to someone else ($($real.AssignedPstnTargetId)). Sort that out first."; $exitCode = 1; continue }
+    }
+    if ($cur -and $cur -ne $e.pilot) { Write-Log FAIL "$($e.label): $($e.owner) has $cur, which is neither the pilot nor the real number. Left alone."; $exitCode = 1; continue }
+    $pilotInv = if ($cur) { Get-CsPhoneNumberAssignment -TelephoneNumber $e.pilot -ErrorAction SilentlyContinue }
+    $loc = ''
+    if ($Config.tenant.pstn -ne 'DirectRouting') {
+      if ($e.kind -eq 'user') { $u = $Config.users | Where-Object { $_.upn -eq $e.owner } | Select-Object -First 1; if ($u -and $locIds.ContainsKey("$($u.location)")) { $loc = $locIds["$($u.location)"] } }
+      elseif ($Config.tenant.sharedCalling -and $e.real -eq $Config.aa.did -and $firstLoc -and $locIds.ContainsKey("$($firstLoc.description)")) { $loc = $locIds["$($firstLoc.description)"] }
+    }
+    $moves.Add([pscustomobject]@{ e=$e; from=$cur; fromType=$(if ($pilotInv) { "$($pilotInv.NumberType)" } else { 'CallingPlan' }); toType=$(if ("$($real.NumberType)") { "$($real.NumberType)" } else { $Config.tenant.pstn }); loc=$loc })
+    Write-Log PLAN "$($e.label): $(if ($cur) { $cur } else { '(no number)' }) -> $($e.real)$(if ($loc) { ' (emergency address set)' })"
+  }
+  ConvertTo-Json -InputObject @($snap) -Depth 5 | Set-Content (Join-Path $SnapDir 'before.json') -Encoding utf8
+  Copy-Item $MapFile (Join-Path $SnapDir 'pilot-numbers.json')
+  Get-ChildItem $SnapDir -Filter *.json | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name } | Set-Content (Join-Path $SnapDir 'SHA256SUMS') -Encoding ascii
+  Write-Log INFO "Snapshot saved to $SnapDir"
+  Write-Host ''
+  Write-Host "==== $($moves.Count) to swap now, $waiting still porting ====" -ForegroundColor White
+
+  # 2. Apply ---------------------------------------------------------------
+  if ($moves.Count -and -not $Execute) { Write-Log INFO 'Dry run complete. Tip: swap one number first with -Execute -Only <real number>, test it, then run the rest.' }
+  if ($moves.Count -and $Execute) {
+    $answer = Read-Host "Swap $($moves.Count) number(s) to the ported numbers? Calls to the pilot numbers stop working for these. Type EXACTLY: I CONFIRM CHANGE"
+    if ($answer -cne 'I CONFIRM CHANGE') { throw 'Confirmation phrase not entered. Nothing was changed.' }
+    foreach ($m in $moves) {
+      $e = $m.e
+      try {
+        if ($m.from) { Invoke-WithRetry -What "removing $($m.from) from $($e.owner)" -Script { Remove-CsPhoneNumberAssignment -Identity $e.owner -PhoneNumber $m.from -PhoneNumberType $m.fromType } }
+        try {
+          $na = @{ Identity = $e.owner; PhoneNumber = $e.real; PhoneNumberType = $m.toType }
+          if ($m.loc) { $na.LocationId = $m.loc }
+          Invoke-WithRetry -What "assigning $($e.real) to $($e.owner)" -Script { Set-CsPhoneNumberAssignment @na }
+        } catch {
+          # Put the pilot number back so the owner isn't left with nothing.
+          if ($m.from) { try { $back = @{ Identity = $e.owner; PhoneNumber = $m.from; PhoneNumberType = $m.fromType }; if ($m.loc) { $back.LocationId = $m.loc }; Set-CsPhoneNumberAssignment @back; Write-Log WARN "$($e.label): restored $($m.from)" } catch { Write-Log FAIL "$($e.label): couldn't restore $($m.from): $($_.Exception.Message)" } }
+          throw
+        }
+        $Manifest.Add([pscustomobject]@{ type='swap'; owner=$e.owner; kind=$e.kind; from=$m.from; fromType=$m.fromType; to=$e.real; toType=$m.toType; locationId=$m.loc })
+        $now = Get-OwnerNumber $e
+        if ($now -eq $e.real) { Write-Log OK "$($e.label): now on $($e.real)"; $Results.Add([pscustomobject]@{ Step=$e.label; Status='Done' }) }
+        else { Write-Log WARN "$($e.label): assigned, but Teams shows '$now' so far (can take a few minutes)"; $Results.Add([pscustomobject]@{ Step=$e.label; Status='Done' }) }
+      } catch {
+        Write-Log FAIL "$($e.label): $($_.Exception.Message)"; $Results.Add([pscustomobject]@{ Step=$e.label; Status='Failed' }); $exitCode = 1
+      }
+    }
+  }
+}
+catch {
+  Write-Log FAIL $_.Exception.Message
+  $exitCode = 1
+}
+finally {
+  ConvertTo-Json -InputObject @($Manifest) -Depth 6 | Set-Content (Join-Path $SnapDir 'manifest.json') -Encoding utf8
+  Write-Host ''
+  Write-Host "==== Summary for run $RunId ====" -ForegroundColor White
+  $Results | Group-Object Status | Sort-Object Name | ForEach-Object { Write-Host ('{0,-8} {1}' -f $_.Name, $_.Count) }
+  $swapped = @($Manifest | Where-Object { $_.type -eq 'swap' -and $_.from } | ForEach-Object { $_.from })
+  if ($Execute -and $Manifest.Count) {
+    Write-Host ''
+    Write-Host 'Test now: call each swapped number from a mobile, and make an outbound call from a person who moved.' -ForegroundColor Yellow
+    Write-Host "Undo:  .\Rollback-TeamsPhone.ps1 -RunId $RunId   (dry run first, then add -Execute)"
+  }
+  if ($swapped.Count) {
+    Write-Host ''
+    Write-Host '==== Release the pilot numbers (by hand, once everything works) ====' -ForegroundColor Yellow
+    Write-Host 'Wait a day or two first: released numbers can''t be recovered and rollback needs them.'
+    Write-Host "  New-CsOnlineTelephoneNumberReleaseOrder -TelephoneNumber `"$($swapped -join ',')`""
+    Write-Host '  Check it with: Get-CsOnlineTelephoneNumberOrder -OrderType Release -OrderId <id it returns>'
+  }
+  Write-Host "Log: $(Join-Path $LogDir "$RunId.log")"
+  Stop-Transcript | Out-Null
+}
+exit $exitCode

@@ -1,0 +1,219 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+  Read-only discovery of a Microsoft 365 tenant for the Teams Phone Build Wizard.
+.DESCRIPTION
+  Generated __GENERATED__ by the Teams Phone Build Wizard.
+  Collects users, licenses, phone numbers (with type and capability), emergency addresses,
+  resource accounts, call queues, auto attendants and policies, and writes one JSON file
+  to load into the wizard. It only calls Get-* cmdlets and asks Graph for read scopes.
+  Nothing in the tenant is changed.
+.EXAMPLE
+  .\Discover-TeamsPhone.ps1
+.EXAMPLE
+  .\Discover-TeamsPhone.ps1 -OutFile .\acme-discovery.json -MaxUsers 2000
+#>
+[CmdletBinding()]
+param(
+  [string]$OutFile,
+  [int]$MaxUsers = 5000,
+  [ValidatePattern('^$|^[0-9a-fA-F-]{36}$')][string]$TenantId = '',
+  [switch]$SkipConnect
+)
+
+Set-StrictMode -Version 1.0
+$ErrorActionPreference = 'Stop'
+
+$RunId  = 'DSC-{0:yyyyMMdd-HHmmss-fff}' -f (Get-Date)
+$Root   = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+$LogDir = Join-Path $Root 'logs'
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+Start-Transcript -Path (Join-Path $LogDir "$RunId.log") | Out-Null
+
+# The wizard's plan, so discovery can check the specific things this build needs (voicemail groups, accounts).
+$Config = @'
+__CONFIG_JSON__
+'@ | ConvertFrom-Json
+
+function Write-Log {
+  param([string]$Level, [string]$Message)
+  $color = @{ INFO='Gray'; OK='Green'; WARN='Yellow'; FAIL='Red' }[$Level]
+  Write-Host ('[{0}] [{1}] [{2,-4}] {3}' -f (Get-Date -Format 'HH:mm:ss'), $RunId, $Level, $Message) -ForegroundColor $color
+}
+
+function Get-Safely {
+  # Runs one read and returns @() with a warning instead of stopping the whole discovery.
+  param([string]$What, [scriptblock]$Script)
+  try { return @(& $Script) } catch { Write-Log WARN "Could not read $What : $($_.Exception.Message)"; return @() }
+}
+
+$exitCode = 0
+try {
+  Write-Log INFO "Discovery $RunId (read-only)"
+  $needed = @('MicrosoftTeams', 'Microsoft.Graph.Authentication', 'Microsoft.Graph.Users', 'Microsoft.Graph.Groups', 'Microsoft.Graph.Identity.DirectoryManagement')
+  foreach ($m in $needed) {
+    if (-not (Get-Module -ListAvailable -Name $m)) { throw "Module $m is required. Install it with: Install-Module $m -Scope CurrentUser" }
+  }
+  if (-not $SkipConnect) {
+    $tid = @{}; if ($TenantId) { $tid.TenantId = $TenantId }
+    Connect-MicrosoftTeams @tid | Out-Null
+    Connect-MgGraph -Scopes 'User.Read.All', 'Organization.Read.All', 'Group.Read.All' -NoWelcome @tid
+  }
+  # Teams and Graph must be signed in to the same tenant (Graph can silently reuse an older sign-in).
+  $csTenant = Get-CsTenant -ErrorAction SilentlyContinue
+  $mgCtx = Get-MgContext
+  if (-not $mgCtx) { throw 'Microsoft Graph is not signed in.' }
+  if ($TenantId -and "$($mgCtx.TenantId)" -ne $TenantId) { throw "Microsoft Graph is signed in to tenant $($mgCtx.TenantId), not $TenantId. Run Disconnect-MgGraph and try again." }
+  if ($csTenant -and "$($csTenant.TenantId)" -ne "$($mgCtx.TenantId)") {
+    throw "Teams is signed in to $($csTenant.DisplayName) ($($csTenant.TenantId)) but Microsoft Graph is signed in to tenant $($mgCtx.TenantId) as $($mgCtx.Account). Run Disconnect-MgGraph and Disconnect-MicrosoftTeams, then run this script again with -TenantId <customer tenant ID> and sign in with an account in the customer's tenant."
+  }
+  Write-Log INFO "Tenant $(if ($csTenant) { $csTenant.DisplayName } else { '' }) ($($mgCtx.TenantId)); Graph account $($mgCtx.Account)"
+
+
+  # Tenant and licenses
+  $org = Get-MgOrganization | Select-Object -First 1
+  $domain = @($org.VerifiedDomains | Where-Object { $_.IsDefault }).Name | Select-Object -First 1
+  $skuRows = foreach ($s in Get-MgSubscribedSku -All) {
+    [ordered]@{ part = $s.SkuPartNumber; id = "$($s.SkuId)"; enabled = [int]$s.PrepaidUnits.Enabled; consumed = [int]$s.ConsumedUnits }
+  }
+  $skuName = @{}; foreach ($s in $skuRows) { $skuName[$s.id] = $s.part }
+  Write-Log OK "Tenant $($org.DisplayName): $(@($skuRows).Count) license types"
+
+  # Phone numbers, paged
+  $numbers = [System.Collections.Generic.List[object]]::new()
+  $skip = 0; $page = 500
+  do {
+    $batch = Get-Safely 'phone numbers' { Get-CsPhoneNumberAssignment -Top $page -Skip $skip }
+    foreach ($n in $batch) { $numbers.Add($n) }
+    $skip += $page
+  } while ($batch.Count -eq $page)
+  Write-Log OK "$($numbers.Count) phone numbers in the tenant"
+  $byTarget = @{}
+  foreach ($n in $numbers) { if ($n.AssignedPstnTargetId) { $byTarget["$($n.AssignedPstnTargetId)"] = $n.TelephoneNumber } }
+
+  # Users: every enabled member account, licensed or not (planning often starts before licenses are bought)
+  $users = Get-Safely 'users' {
+    Get-MgUser -All -Filter "accountEnabled eq true and userType eq 'Member'" -Property id, displayName, userPrincipalName, mail, proxyAddresses, usageLocation, assignedLicenses
+  }
+  $userRows = foreach ($u in ($users | Select-Object -First $MaxUsers)) {
+    [ordered]@{
+      id            = "$($u.Id)"
+      name          = $u.DisplayName
+      upn           = $u.UserPrincipalName
+      mail          = $u.Mail
+      aliases       = @($u.ProxyAddresses | Where-Object { $_ -match '^smtp:' } | ForEach-Object { $_ -replace '^smtp:', '' })
+      usageLocation = $u.UsageLocation
+      licenses      = @($u.AssignedLicenses | ForEach-Object { $skuName["$($_.SkuId)"] } | Where-Object { $_ })
+      did           = $byTarget["$($u.Id)"]
+    }
+  }
+  $idToUpn = @{}; foreach ($u in $users) { $idToUpn["$($u.Id)"] = $u.UserPrincipalName }
+  Write-Log OK ("{0} enabled users ({1} with any license)" -f @($userRows).Count, @($userRows | Where-Object { @($_.licenses).Count -gt 0 }).Count)
+
+  # Resource accounts, queues, attendants
+  $raRows = foreach ($r in (Get-Safely 'resource accounts' { Get-CsOnlineApplicationInstance })) {
+    $idToUpn["$($r.ObjectId)"] = $r.UserPrincipalName
+    [ordered]@{
+      upn  = $r.UserPrincipalName; name = $r.DisplayName; id = "$($r.ObjectId)"
+      did  = ("$($r.PhoneNumber)" -replace '^tel:', '')
+      kind = $(if ("$($r.ApplicationId)" -eq 'ce933385-9390-45d1-9512-c8d228074e07') { 'AA' } elseif ("$($r.ApplicationId)" -eq '11cd3e2e-fccb-42ad-ad00-878b93575e07') { 'CQ' } else { 'Other' })
+    }
+  }
+  $numberRows = foreach ($n in $numbers) {
+    [ordered]@{
+      number     = $n.TelephoneNumber
+      type       = "$($n.NumberType)"
+      capability = @($n.Capability | ForEach-Object { "$_" })
+      assignedTo = $(if ($n.AssignedPstnTargetId) { $(if ($idToUpn["$($n.AssignedPstnTargetId)"]) { $idToUpn["$($n.AssignedPstnTargetId)"] } else { "$($n.AssignedPstnTargetId)" }) } else { '' })
+      city       = "$($n.City)"
+      status     = "$($n.ActivationState)"
+    }
+  }
+  $queues = Get-Safely 'call queues' { Get-CsCallQueue } | ForEach-Object { $_.Name }
+  $aas    = Get-Safely 'auto attendants' { Get-CsAutoAttendant } | ForEach-Object { $_.Name }
+
+  # Emergency addresses and policies
+  $locRows = foreach ($a in (Get-Safely 'emergency addresses' { Get-CsOnlineLisCivicAddress })) {
+    [ordered]@{
+      description = $a.Description; company = $a.CompanyName; houseNumber = "$($a.HouseNumber)"
+      street = (@($a.StreetName, $a.StreetSuffix) | Where-Object { $_ }) -join ' '
+      city = $a.City; province = $a.StateOrProvince; postal = $a.PostalCode; country = $a.CountryOrRegion
+      validated = "$($a.ValidationStatus)"; latitude = "$($a.Latitude)"; longitude = "$($a.Longitude)"
+    }
+  }
+  $callingPolicies = Get-Safely 'calling policies' { Get-CsTeamsCallingPolicy } | ForEach-Object { "$($_.Identity)" -replace '^Tag:', '' }
+  $dialPlans       = Get-Safely 'dial plans' { Get-CsTenantDialPlan } | ForEach-Object { "$($_.Identity)" -replace '^Tag:', '' }
+  # Existing Direct Routing (for example a 3CX-to-Teams integration) conflicts with new Calling Plan numbers.
+  $gateways = foreach ($gw in (Get-Safely 'Direct Routing gateways' { Get-CsOnlinePSTNGateway })) { [ordered]@{ fqdn = "$($gw.Identity)"; enabled = [bool]$gw.Enabled } }
+  $vrps = foreach ($v in (Get-Safely 'voice routing policies' { Get-CsOnlineVoiceRoutingPolicy })) { [ordered]@{ name = ("$($v.Identity)" -replace '^Tag:', ''); usages = @($v.OnlinePstnUsages) } }
+  $voiceUsers = foreach ($u in (Get-Safely 'Teams voice users' { Get-CsOnlineUser -Filter "EnterpriseVoiceEnabled -eq `$true" })) {
+    [ordered]@{ upn = $u.UserPrincipalName; lineUri = ("$($u.LineUri)" -replace '^tel:', ''); voiceRoutingPolicy = "$($u.OnlineVoiceRoutingPolicy)"; callingPolicy = "$($u.TeamsCallingPolicy)" }
+  }
+  if (@($gateways).Count) { Write-Log WARN "Direct Routing gateways found: $(@($gateways.fqdn) -join ', ')" }
+
+  # Readiness: one-time tenant gates that stop a build. All reads; nothing is changed.
+  $country = if ($Config.tenant.usageLocation) { "$($Config.tenant.usageLocation)" } else { 'CA' }
+  $e911 = [ordered]@{ country = $country; checked = $false; accepted = $null; detail = '' }
+  try {
+    # This cmdlet sets its own error handling, so no -ErrorAction here.
+    $disc = Get-CsOnlineEnhancedEmergencyServiceDisclaimer -CountryOrRegion $country
+    $e911.checked = $true
+    $e911.detail = "$(ConvertTo-Json -InputObject $disc -Depth 3 -Compress)"
+    $resp = @('Response', 'ResponseStatus', 'Status', 'Accepted') | ForEach-Object { if ($disc -and $disc.PSObject.Properties.Name -contains $_) { "$($disc.$_)" } } | Where-Object { $_ } | Select-Object -First 1
+    $e911.accepted = if ($resp) { ($resp -match 'accept|true') -and ($resp -notmatch 'not|false') } elseif ($disc -and (($disc.PSObject.Properties.Name -contains 'RespondedByObjectId' -and $disc.RespondedByObjectId) -or ($disc.PSObject.Properties.Name -contains 'ResponseTimestamp' -and $disc.ResponseTimestamp))) { $true } else { $null }
+  } catch { $e911.detail = "$($_.Exception.Message)" }
+  Write-Log $(if ($e911.accepted -eq $true) { 'OK' } else { 'WARN' }) "911 terms for $country : $(if ($e911.accepted -eq $true) { 'accepted' } elseif ($e911.accepted -eq $false) { 'NOT accepted' } else { 'could not tell (check by hand)' })"
+
+  $vmTargets = @(@($Config.queues | Where-Object { $_.timeoutAction -eq 'Voicemail' } | ForEach-Object { $_.timeoutTarget }) +
+    @($Config.queues | Where-Object { $_.alt -and $_.alt.enabled -and $_.alt.targetType -eq 'Voicemail' } | ForEach-Object { $_.alt.target }) +
+    @($(if ($Config.aa.enabled) { @($(if ($Config.aa.afterAction -eq 'Voicemail') { $Config.aa.afterTarget })) + @(@($Config.aa.options) + @($Config.aa.afterOptions) | Where-Object { $_.targetType -eq 'Voicemail' } | ForEach-Object { $_.target }) })) |
+    Where-Object { $_ } | Select-Object -Unique)
+  $vmRows = foreach ($vm in $vmTargets) {
+    $g = Get-Safely "group $vm" { Get-MgGroup -Filter "mail eq '$vm'" -Property id, mail, groupTypes } | Select-Object -First 1
+    if ($g) {
+      $ext = $null
+      try { $ext = (Get-MgGroup -GroupId $g.Id -Property allowExternalSenders -ErrorAction Stop).AllowExternalSenders } catch { }
+      [ordered]@{ mail = $vm; exists = $true; unified = (@($g.GroupTypes) -contains 'Unified'); allowExternalSenders = $ext }
+    } else {
+      [ordered]@{ mail = $vm; exists = $false; mailbox = [bool](Get-Safely "user $vm" { Get-MgUser -UserId $vm -Property id }) }
+    }
+  }
+  $verified = @($org.VerifiedDomains | ForEach-Object { "$($_.Name)".ToLower() })
+
+  $result = [ordered]@{
+    kind             = 'teams-phone-discovery'
+    version          = 1
+    runId            = $RunId
+    collectedAt      = (Get-Date).ToUniversalTime().ToString('o')
+    tenant           = [ordered]@{ name = $org.DisplayName; id = "$($org.Id)"; domain = $domain }
+    skus             = @($skuRows)
+    users            = @($userRows)
+    numbers          = @($numberRows)
+    resourceAccounts = @($raRows)
+    callQueues       = @($queues)
+    autoAttendants   = @($aas)
+    locations        = @($locRows)
+    callingPolicies  = @($callingPolicies)
+    dialPlans        = @($dialPlans)
+    pstnGateways     = @($gateways)
+    voiceRoutingPolicies = @($vrps)
+    voiceUsers       = @($voiceUsers)
+    readiness        = [ordered]@{ e911 = $e911; vmGroups = @($vmRows); verifiedDomains = $verified }
+  }
+  if (-not $OutFile) { $OutFile = Join-Path $Root ("discovery-{0}-{1:yyyyMMdd}.json" -f ($(if ($domain) { $domain } else { 'tenant' }) -replace '[^\w.-]', '_'), (Get-Date)) }
+  ConvertTo-Json -InputObject $result -Depth 8 | Set-Content -Path $OutFile -Encoding utf8
+  $hash = (Get-FileHash $OutFile -Algorithm SHA256).Hash
+
+  Write-Host ''
+  Write-Host "==== Discovery summary ($RunId) ====" -ForegroundColor White
+  Write-Host ("Users:            {0}" -f @($userRows).Count)
+  Write-Host ("Phone numbers:    {0} ({1} unassigned)" -f $numbers.Count, @($numbers | Where-Object { -not $_.AssignedPstnTargetId }).Count)
+  Write-Host ("Resource accounts:{0}  Queues: {1}  Auto attendants: {2}" -f @($raRows).Count, @($queues).Count, @($aas).Count)
+  Write-Host ("Emergency addrs:  {0}" -f @($locRows).Count)
+  Write-Host "Output:           $OutFile"
+  Write-Host "SHA-256:          $hash"
+  Write-Host 'Load this file in the wizard: Tenant step > Discovery > Load discovery file.'
+}
+catch { Write-Log FAIL $_.Exception.Message; $exitCode = 1 }
+finally { Stop-Transcript | Out-Null }
+exit $exitCode
